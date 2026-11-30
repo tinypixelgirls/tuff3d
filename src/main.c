@@ -25,6 +25,8 @@ typedef struct {
     unsigned order;      /* selection stamp, highest is the lead object */
     Prim prim;           /* construction history, PRIM_NONE once components are edited */
     float nangle;        /* normal angle: 0 = hard shade, 180 = smooth, between = hard over that angle */
+    int smooth;          /* smooth mesh preview (keys 1/2/3): 0 off, 1 smooth, 2 smooth with the cage drawn */
+    int iso;             /* stays visible while Isolate Select is on */
 } Obj;
 
 enum { M_OBJ, M_VERT, M_EDGE, M_FACE, M_MULTI };   /* component modes match COMP_* */
@@ -44,6 +46,13 @@ static float mergeDist = 0.01f;     /* Mesh > Merge Vertices */
 static float bevelW = 0.1f;         /* Edit Mesh > Bevel */
 static int bridgeDivs;              /* Edit Mesh > Bridge */
 static int liveCmd;                 /* the last step was this op: its settings redo it live */
+static int symAxis;                 /* live symmetry: 0 off, 1 X, 2 Y, 3 Z (object space) */
+static int softOn;                  /* soft selection (B) */
+static float softRad = 1;           /* soft selection falloff radius, world units */
+static int smoothLvl = 2;           /* smooth mesh preview divisions */
+static int xray, isoOn, gridOn = 1;
+static float symSide = 1;           /* symmetry: the side last clicked on (+1 / -1) drives the edits */
+static int bboxSide;                /* sel_bbox: only that side (for the manipulator pivot) */
 static V3 paintCol = { 1, 0, 0 };
 static float paintOpa = 1, paintRad = 40;
 static char g_path[MAX_PATH];
@@ -53,7 +62,7 @@ static unsigned editStamp;
 static int hvObj = -1, hvKind, hvIdx, tracking, hudOn = 1;
 static int dk, dkBtn, mx0, my0, curx = -1000, cury = -1000, selMod;
 static float rad0;
-enum { D_NONE, D_PEND, D_MARQ, D_MANIP, D_TUMBLE, D_PAN, D_DOLLY, D_PAINT, D_BRUSH, D_WELD };   /* preselection highlight (hvKind 0 = whole object) */
+enum { D_NONE, D_PEND, D_MARQ, D_MANIP, D_TUMBLE, D_PAN, D_DOLLY, D_PAINT, D_BRUSH, D_WELD, D_SOFTR };   /* preselection highlight (hvKind 0 = whole object) */
 
 static HWND hMain, hView, hPanel, hStatus, hBar;
 static HDC hdc;
@@ -64,6 +73,7 @@ static int vw = 1, vh = 1, panelOn = 1;
 static float ds = 1;
 
 static void refresh_all(void);
+static float sym_tol(const struct Mesh *m);
 static void status_text(void);
 static int delete_ev(void);
 static void status_update(void);
@@ -76,6 +86,9 @@ static DWORD msgT;
 static void msg(const char *s) { snprintf(g_msg, sizeof g_msg, "%s", s); msgT = GetTickCount(); toast(s); }
 
 static M4 obj_mat(const Obj *o) { return m4_trs(o->t, o->r, o->s); }
+
+/* not drawn or pickable: hidden (Ctrl+H), or outside an Isolate Select */
+static int gone(const Obj *o) { return o->hidden || (isoOn && !o->iso); }
 
 /* ================================================================ themes */
 
@@ -375,6 +388,7 @@ static Obj *obj_new(const char *base)
     memset(o, 0, sizeof *o);
     o->s = v3(1, 1, 1);
     o->nangle = defAngle;
+    o->iso = 1;
     unique_name(o->name, base);
     nob++;
     return o;
@@ -687,6 +701,7 @@ static void draw_edges(const Mesh *m, int selOnly)
    happens on every edit or selection change, so tumbling, hovering and idle redraws are cheap. */
 
 typedef struct { const V3 *key; int nv, nf, ntri; unsigned gen; float *v; V3 lo, hi; } DrawCache;
+#define DC_STRIDE 10   /* rgba, normal, position */
 static DrawCache *dcache;
 static int ndcache;
 static unsigned geoGen = 1;
@@ -705,10 +720,16 @@ static DrawCache *cache_get(int i)
     const Mesh *m = &o->m;
     if (c->gen == geoGen && c->key == m->p && c->nv == m->nv && c->nf == m->nf) return c;
     int tint = o->hil && shows(M_FACE), nt = 0;
+    float alpha = xray ? 0.45f : 1;
+    Mesh sm;
+    if (o->smooth) {   /* smooth mesh preview: draw the subdivided surface, edit the cage */
+        sm = mesh_subdivide(m, smoothLvl);
+        m = &sm;
+    }
     for (int f = 0; f < m->nf; f++) nt += m->fo[f + 1] - m->fo[f] - 2;
-    c->v = realloc(c->v, (size_t)(nt > 0 ? nt : 1) * 27 * sizeof(float));
+    c->v = realloc(c->v, (size_t)(nt > 0 ? nt : 1) * 3 * DC_STRIDE * sizeof(float));
     V3 *cn = malloc((m->fo[m->nf] + 1) * sizeof(V3));
-    mesh_cnormals(m, o->nangle, cn);
+    mesh_cnormals(m, o->smooth ? 180 : o->nangle, cn);
     float *w = c->v;
     for (int f = 0; f < m->nf; f++) {
         int s = m->fo[f], n = m->fo[f + 1] - s;
@@ -717,13 +738,14 @@ static DrawCache *cache_get(int i)
             for (int j = 0; j < 3; j++) {
                 V3 col = m->c[m->fi[cs[j]]], p = m->p[m->fi[cs[j]]], nn = cn[cs[j]];
                 if (tint && m->fs[f]) col = v3lerp(col, v3(1, 0.45f, 0.1f), 0.65f);
-                *w++ = col.x; *w++ = col.y; *w++ = col.z;
+                *w++ = col.x; *w++ = col.y; *w++ = col.z; *w++ = alpha;
                 *w++ = nn.x; *w++ = nn.y; *w++ = nn.z;
                 *w++ = p.x; *w++ = p.y; *w++ = p.z;
             }
         }
     }
     free(cn);
+    if (o->smooth) { mesh_free(&sm); m = &o->m; }
     c->lo = v3(1e30f, 1e30f, 1e30f);
     c->hi = v3(-1e30f, -1e30f, -1e30f);
     for (int v = 0; v < m->nv; v++) {
@@ -745,12 +767,12 @@ static void draw_cached(int i, int shade)
     DrawCache *c = cache_get(i);
     if (!c->ntri) return;
     glEnableClientState(GL_VERTEX_ARRAY);
-    glVertexPointer(3, GL_FLOAT, 9 * sizeof(float), c->v + 6);
+    glVertexPointer(3, GL_FLOAT, DC_STRIDE * sizeof(float), c->v + 7);
     if (shade) {
         glEnableClientState(GL_COLOR_ARRAY);
         glEnableClientState(GL_NORMAL_ARRAY);
-        glColorPointer(3, GL_FLOAT, 9 * sizeof(float), c->v);
-        glNormalPointer(GL_FLOAT, 9 * sizeof(float), c->v + 3);
+        glColorPointer(4, GL_FLOAT, DC_STRIDE * sizeof(float), c->v);
+        glNormalPointer(GL_FLOAT, DC_STRIDE * sizeof(float), c->v + 4);
     }
     glDrawArrays(GL_TRIANGLES, 0, c->ntri * 3);
     glDisableClientState(GL_COLOR_ARRAY);
@@ -785,7 +807,7 @@ static int ray_box(V3 o, V3 d, V3 lo, V3 hi)
 /* world space ray against object i, skipping the triangles when the ray misses its bounding box */
 static int obj_raycast(int i, V3 o, V3 d, float *t)
 {
-    if (ob[i].hidden) return -1;
+    if (gone(&ob[i])) return -1;
     DrawCache *c = cache_get(i);
     M4 iM = m4_inv(obj_mat(&ob[i]));
     V3 lo = m4_pt(iM, o), ld = m4_dir(iM, d);
@@ -819,7 +841,7 @@ static void depth_capture(int x0, int y0, int x1, int y1)
     glPolygonOffset(1, 1);
     for (int i = 0; i < nob; i++) {
         M4 M = obj_mat(&ob[i]);
-        if (ob[i].hidden) continue;
+        if (gone(&ob[i])) continue;
         glPushMatrix();
         glMultMatrixf(M.m);
         draw_cached(i, 0);
@@ -839,7 +861,7 @@ static void depth_capture(int x0, int y0, int x1, int y1)
 
 static int visible(float x, float y, float z)
 {
-    if (wire || !dvalid) return 1;
+    if (wire || xray || !dvalid) return 1;
     int ix = (int)x, iy = (int)y;
     if (ix < dx0 || iy < dy0 || ix >= dx0 + dw || iy >= dy0 + dh) return 0;
     return z <= dbuf[(dh - 1 - (iy - dy0)) * dw + (ix - dx0)] + 2e-5f;
@@ -964,7 +986,7 @@ static void select_rect(int x0, int y0, int x1, int y1, int mod)
         Mesh *m = &o->m;
         M4 M = obj_mat(o);
         float x, y, z;
-        if (o->hidden) continue;
+        if (gone(o)) continue;
         if (mode == M_OBJ) {
             for (int v = 0; v < m->nv; v++)
                 if (proj(m4_pt(M, m->p[v]), &x, &y, NULL) && INSIDE(x, y)) { select_obj_flag(o, mod); break; }
@@ -997,7 +1019,7 @@ static int edge_pick(int mx, int my, int *obj, int *edge, float *u)
     *obj = -1;
     depth_capture(mx - R - 4, my - R - 4, mx + R + 4, my + R + 4);
     for (int i = 0; i < nob; i++) {
-        if (ob[i].hidden) continue;
+        if (gone(&ob[i])) continue;
         Mesh *m = &ob[i].m;
         M4 M = obj_mat(&ob[i]);
         for (int e = 0; e < m->ne; e++) {
@@ -1143,7 +1165,7 @@ static void mc_hover(int x, int y)
     float best = (float)R;
     depth_capture(x - 20, y - 20, x + 20, y + 20);
     for (int i = 0; i < nob; i++) {
-        if (ob[i].hidden || (mc.obj >= 0 && i != mc.obj)) continue;
+        if (gone(&ob[i]) || (mc.obj >= 0 && i != mc.obj)) continue;
         Mesh *m = &ob[i].m;
         M4 M = obj_mat(&ob[i]);
         for (int v = 0; v < m->nv; v++) {
@@ -1268,7 +1290,7 @@ static int sel_bbox(V3 *mn, V3 *mx, int all)
         Obj *o = &ob[i];
         Mesh *m = &o->m;
         unsigned char *mask = NULL;
-        if (o->hidden) continue;
+        if (gone(o)) continue;
         if (!all) {
             if (!active(o)) continue;
             if (mode != M_OBJ) {
@@ -1277,6 +1299,13 @@ static int sel_bbox(V3 *mn, V3 *mx, int all)
             }
         }
         M4 M = obj_mat(o);
+        if (mask && bboxSide && symAxis) {
+            /* symmetry: the manipulator sits on the driving side (when anything is selected there) */
+            int ax = symAxis - 1, keep = 0;
+            float tol = sym_tol(m);
+            for (int v = 0; v < m->nv; v++) keep += mask[v] && (&m->p[v].x)[ax] * symSide > tol;
+            for (int v = 0; keep && v < m->nv; v++) if ((&m->p[v].x)[ax] * symSide < -tol) mask[v] = 0;
+        }
         for (int v = 0; v < m->nv; v++) {
             if (mask && !mask[v]) continue;
             V3 p = m4_pt(M, m->p[v]);
@@ -1296,7 +1325,10 @@ static V3 sel_pivot(void)
         return l ? l->t : v3(0, 0, 0);
     }
     V3 a, b;
-    if (!sel_bbox(&a, &b, 0)) return v3(0, 0, 0);
+    bboxSide = 1;
+    int any = sel_bbox(&a, &b, 0);
+    bboxSide = 0;
+    if (!any) return v3(0, 0, 0);
     return v3mul(v3add(a, b), 0.5f);
 }
 
@@ -1402,6 +1434,137 @@ static void set_tool(int t)
     if ((t == T_LOOP || t == T_CUT) && mode != M_EDGE && mode != M_MULTI) set_mode(M_EDGE);
 }
 
+/* ================================================================ symmetry and soft selection
+
+   Symmetry mirrors component edits across the object's own X, Y or Z plane: a vertex is paired with
+   the vertex at its mirror image (within a small tolerance), vertices on the plane stay on it. Soft
+   selection moves vertices near the selection too, by a smooth falloff over softRad world units. */
+
+static float sym_tol(const Mesh *m)
+{
+    V3 lo = v3(1e30f, 1e30f, 1e30f), hi = v3(-1e30f, -1e30f, -1e30f);
+    for (int v = 0; v < m->nv; v++) {
+        lo = v3(fminf(lo.x, m->p[v].x), fminf(lo.y, m->p[v].y), fminf(lo.z, m->p[v].z));
+        hi = v3(fmaxf(hi.x, m->p[v].x), fmaxf(hi.y, m->p[v].y), fmaxf(hi.z, m->p[v].z));
+    }
+    float d = m->nv ? v3len(v3sub(hi, lo)) * 1e-3f : 0;
+    return d > 1e-5f ? d : 1e-5f;
+}
+
+static const V3 *wsortP;
+static int cmp_wx(const void *a, const void *b)
+{
+    float d = wsortP[*(const int *)a].x - wsortP[*(const int *)b].x;
+    return d > 0 ? 1 : d < 0 ? -1 : 0;
+}
+
+/* per vertex weight: 1 on mask, then (soft selection on) a smooth falloff to 0 at softRad */
+static float *aff_weights(const Obj *o, const unsigned char *mask)
+{
+    const Mesh *m = &o->m;
+    float *w = calloc(m->nv + 1, sizeof(float));
+    int ns = 0;
+    for (int v = 0; v < m->nv; v++) if (mask[v]) { w[v] = 1; ns++; }
+    if (!softOn || !ns || softRad <= 0) return w;
+    M4 M = obj_mat(o);
+    V3 *wp = malloc((m->nv + 1) * sizeof(V3));
+    int *si = malloc((ns + 1) * sizeof(int)), k = 0;
+    for (int v = 0; v < m->nv; v++) { wp[v] = m4_pt(M, m->p[v]); if (mask[v]) si[k++] = v; }
+    wsortP = wp;
+    qsort(si, ns, sizeof(int), cmp_wx);
+    float r = softRad, r2 = r * r;
+    for (int v = 0; v < m->nv; v++) {
+        if (mask[v]) continue;
+        float best = r2, lo = wp[v].x - r;
+        int a = 0, z = ns;
+        while (a < z) { int mid = (a + z) / 2; if (wp[si[mid]].x < lo) a = mid + 1; else z = mid; }
+        for (int i = a; i < ns && wp[si[i]].x <= wp[v].x + r; i++) {
+            V3 d = v3sub(wp[si[i]], wp[v]);
+            float d2 = v3dot(d, d);
+            if (d2 < best) best = d2;
+        }
+        if (best < r2) {
+            float t = sqrtf(best) / r;
+            w[v] = (1 - t) * (1 - t) * (1 + 2 * t);
+        }
+    }
+    free(wp);
+    free(si);
+    return w;
+}
+
+/* the vertices a drag would move, with weights: the selection, its mirror image (symmetry) and the
+   soft falloff around both. NULL when nothing is selected. */
+static float *drag_weights(const Obj *o, int **partner)
+{
+    const Mesh *m = &o->m;
+    unsigned char *mask = malloc(m->nv + 1);
+    *partner = NULL;
+    if (!mesh_vmask(m, mode, mask)) { free(mask); return NULL; }
+    if (symAxis) {
+        int *pt = malloc((m->nv + 1) * sizeof(int));
+        mesh_mirror_map(m, symAxis - 1, sym_tol(m), pt);
+        for (int v = 0; v < m->nv; v++) if (mask[v] && pt[v] >= 0) mask[pt[v]] = 1;
+        *partner = pt;
+    }
+    float *w = aff_weights(o, mask);
+    free(mask);
+    return w;
+}
+
+/* With symmetry on, a selection change on one side is copied to the mirrored components */
+typedef struct { unsigned char *v, *e, *f; } SelCopy;
+static SelCopy *symSel;
+static int nsymSel;
+
+static void sym_sel_begin(void)
+{
+    if (!symAxis || mode == M_OBJ) return;
+    nsymSel = nob;
+    symSel = calloc(nob + 1, sizeof *symSel);
+    for (int i = 0; i < nob; i++) {
+        Mesh *m = &ob[i].m;
+        if (!ob[i].hil) continue;
+        symSel[i].v = malloc(m->nv + 1); memcpy(symSel[i].v, m->vs, m->nv);
+        symSel[i].e = malloc(m->ne + 1); memcpy(symSel[i].e, m->es, m->ne);
+        symSel[i].f = malloc(m->nf + 1); memcpy(symSel[i].f, m->fs, m->nf);
+    }
+}
+
+/* the mirror image of each changed component gets the same new state */
+static void sym_apply(Mesh *m, const SelCopy *c, int axis)
+{
+    int *vp = malloc((m->nv + 1) * sizeof(int)), *ep = malloc((m->ne + 1) * sizeof(int)), *fp = malloc((m->nf + 1) * sizeof(int));
+    mesh_mirror_map(m, axis, sym_tol(m), vp);
+    mesh_mirror_comps(m, vp, ep, fp);
+    /* c NULL (Select > Mirror Selection): just add the mirror image of what is selected */
+    for (int v = 0; v < m->nv; v++) if (vp[v] >= 0 && (c ? m->vs[v] != c->v[v] : m->vs[v])) m->vs[vp[v]] = m->vs[v];
+    for (int e = 0; e < m->ne; e++) if (ep[e] >= 0 && (c ? m->es[e] != c->e[e] : m->es[e])) m->es[ep[e]] = m->es[e];
+    for (int f = 0; f < m->nf; f++) if (fp[f] >= 0 && (c ? m->fs[f] != c->f[f] : m->fs[f])) m->fs[fp[f]] = m->fs[f];
+    free(vp); free(ep); free(fp);
+}
+
+static void sym_sel_end(void)
+{
+    if (!symSel) return;
+    float sum = 0;
+    for (int i = 0; i < nob && i < nsymSel; i++) {
+        SelCopy *c = &symSel[i];
+        Mesh *m = &ob[i].m;
+        if (!c->v || !ob[i].hil) continue;
+        /* the side the clicked / boxed components are on drives later drags */
+        int ax = symAxis - 1;
+        for (int v = 0; v < m->nv; v++) if (m->vs[v] != c->v[v]) sum += (&m->p[v].x)[ax];
+        for (int e = 0; e < m->ne; e++) if (m->es[e] != c->e[e]) sum += (&m->p[m->ev[2 * e]].x)[ax] + (&m->p[m->ev[2 * e + 1]].x)[ax];
+        for (int f = 0; f < m->nf; f++) if (m->fs[f] != c->f[f]) { V3 fc = mesh_fcenter(m, f); sum += (&fc.x)[ax]; }
+        sym_apply(m, c, ax);
+    }
+    for (int i = 0; i < nsymSel; i++) { free(symSel[i].v); free(symSel[i].e); free(symSel[i].f); }
+    if (fabsf(sum) > 1e-6f) symSide = sum < 0 ? -1.0f : 1.0f;
+    free(symSel);
+    symSel = NULL;
+}
+
 /* ================================================================ manipulator */
 
 typedef struct { V3 piv, ax[3]; float L; } MG;
@@ -1435,7 +1598,9 @@ static M4 manip_frame(void)
     return m4_id();
 }
 
-typedef struct { int obj, n; int *vi; V3 *p0; V3 t0, r0, s0; } DEnt;
+/* a dragged object: vi/p0/w are the vertices the drag moves (weights < 1 from soft selection),
+   seam ones stay on the symmetry plane; fv follow their mirror image vi[fsrc] (symmetry) */
+typedef struct { int obj, n, nf, ax; int *vi; V3 *p0; float *w; unsigned char *seam; int *fv, *fsrc; V3 t0, r0, s0; } DEnt;
 static struct {
     int on, handle, mx0, my0, dirty, planeMode;
     V3 piv, cur, ax[3], axis, pn, hit0, prevv;
@@ -1520,6 +1685,8 @@ static int manip_hit(int mx, int my)
     return h;
 }
 
+static int symMiss;   /* symmetry is on but the selection has no mirror image */
+
 static void drag_begin(int h, int mx, int my)
 {
     cam_update();
@@ -1601,18 +1768,57 @@ static void drag_begin(int h, int mx, int my)
         e->r0 = ob_->r;
         e->s0 = ob_->s;
         if (mode != M_OBJ) {
-            unsigned char *mask = malloc(ob_->m.nv + 1);
-            int n = mesh_vmask(&ob_->m, mode, mask);
-            if (!n) { free(mask); continue; }
-            e->vi = malloc(n * sizeof(int));
-            e->p0 = malloc(n * sizeof(V3));
-            for (int v = 0; v < ob_->m.nv; v++)
-                if (mask[v]) { e->vi[e->n] = v; e->p0[e->n] = ob_->m.p[v]; e->n++; }
-            free(mask);
+            Mesh *m = &ob_->m;
+            int *pt, ax = symAxis - 1, paired = 0;
+            unsigned char *sel = malloc(m->nv + 1);
+            mesh_vmask(m, mode, sel);
+            float *w = drag_weights(ob_, &pt), side = 0;
+            if (!w) { free(sel); free(pt); continue; }
+            /* symmetry: the side the selection is on drives, the other side follows */
+            int ns = 0;
+            for (int v = 0; pt && v < m->nv; v++)
+                if (sel[v]) { side += (&m->p[v].x)[ax]; paired += pt[v] >= 0; ns++; }
+            side = fabsf(side) <= sym_tol(m) * (ns + 1) ? symSide : side < 0 ? -1.0f : 1.0f;   /* balanced: the clicked side */
+            if (pt && !paired) symMiss = 1;
+            int nd = 0, nfl = 0, *jmap = malloc((m->nv + 1) * sizeof(int));
+            for (int v = 0; v < m->nv; v++) {
+                jmap[v] = -1;
+                if (w[v] <= 0) continue;
+                int q = pt ? pt[v] : -1;
+                if (q >= 0 && q != v && (&m->p[v].x)[ax] * side < 0 && w[q] > 0) nfl++;
+                else nd++;
+            }
+            e->vi = malloc((nd + 1) * sizeof(int));
+            e->p0 = malloc((nd + 1) * sizeof(V3));
+            e->w = malloc((nd + 1) * sizeof(float));
+            e->seam = calloc(nd + 1, 1);
+            e->fv = malloc((nfl + 1) * sizeof(int));
+            e->fsrc = malloc((nfl + 1) * sizeof(int));
+            e->ax = ax;
+            for (int v = 0; v < m->nv; v++) {
+                int q = pt ? pt[v] : -1;
+                if (w[v] <= 0 || (q >= 0 && q != v && (&m->p[v].x)[ax] * side < 0 && w[q] > 0)) continue;
+                jmap[v] = e->n;
+                e->vi[e->n] = v; e->p0[e->n] = m->p[v]; e->w[e->n] = w[v]; e->seam[e->n] = q == v; e->n++;
+            }
+            for (int v = 0; v < m->nv; v++) {
+                int q = pt ? pt[v] : -1;
+                if (w[v] > 0 && q >= 0 && q != v && (&m->p[v].x)[ax] * side < 0 && w[q] > 0 && jmap[q] >= 0) {
+                    e->fv[e->nf] = v; e->fsrc[e->nf] = jmap[q]; e->nf++;
+                }
+            }
+            free(sel); free(pt); free(w); free(jmap);
         }
         dg.ne++;
     }
     dg.on = 1;
+    if (symMiss) {
+        static const char *an[] = { "X", "Y", "Z" };
+        char b[120];
+        snprintf(b, sizeof b, "Symmetry %s: no mirror match - is the mesh symmetric across its own %s axis?", an[symAxis - 1], an[symAxis - 1]);
+        msg(b);
+        symMiss = 0;
+    }
 }
 
 static float nz(float v) { return fabsf(v) < 5e-4f ? 0 : v; }   /* no "-0.000" in readouts */
@@ -1628,11 +1834,12 @@ static int snap_target(int mx, int my, V3 *out)
     for (int i = 0; i < nob; i++) {
         Obj *o = &ob[i];
         DEnt *e = NULL;
-        if (o->hidden) continue;
+        if (gone(o)) continue;
         for (int k = 0; k < dg.ne; k++) if (dg.e[k].obj == i) e = &dg.e[k];
         if (e && mode == M_OBJ) continue;
         unsigned char *skip = e ? calloc(o->m.nv + 1, 1) : NULL;
         for (int j = 0; e && j < e->n; j++) skip[e->vi[j]] = 1;
+        for (int j = 0; e && j < e->nf; j++) skip[e->fv[j]] = 1;
         M4 M = obj_mat(o);
         for (int v = 0; v < o->m.nv; v++) {
             float x, y;
@@ -1652,6 +1859,7 @@ static void drag_move(int mx, int my)
     cam_update();
     V3 o, d, delta = v3(0, 0, 0), sv = v3(1, 1, 1);
     M4 R = m4_id();
+    float ang = 0;
     int h = dg.handle;
     mouse_ray((float)mx, (float)my, &o, &d);
     if (tool == T_MOVE) {
@@ -1700,6 +1908,7 @@ static void drag_move(int mx, int my)
         float a = dg.ang;
         if (key('J')) a = roundf(a / (PI_F / 12)) * (PI_F / 12);   /* hold J: 15 degree steps */
         R = m4_axis_angle(dg.axis, a);
+        ang = a;
         snprintf(g_msg, sizeof g_msg, "Rotate %.1f deg%s", nz(a * 180 / PI_F), key('J') ? "  (15 deg steps)" : "");
     } else {
         float f = 1 + ((mx - dg.mx0) * dg.sdx + (my - dg.my0) * dg.sdy) / dg.Lpx;
@@ -1729,16 +1938,25 @@ static void drag_move(int mx, int my)
         M4 M = obj_mat(ob_), iM = m4_inv(M);
         for (int j = 0; j < e->n; j++) {
             V3 w = m4_pt(M, e->p0[j]);
+            float wt = e->w[j];
             if (tool == T_MOVE) {
-                w = v3add(w, delta);
+                w = v3add(w, v3mul(delta, wt));
             } else if (tool == T_ROTATE) {
-                w = v3add(dg.piv, m4_dir(R, v3sub(w, dg.piv)));
+                M4 Rk = wt >= 1 ? R : m4_axis_angle(dg.axis, ang * wt);
+                w = v3add(dg.piv, m4_dir(Rk, v3sub(w, dg.piv)));
             } else {
                 V3 dd = v3sub(w, dg.piv), n = dg.piv;
-                for (int c = 0; c < 3; c++) n = v3add(n, v3mul(dg.ax[c], v3dot(dd, dg.ax[c]) * (&sv.x)[c]));
+                for (int c = 0; c < 3; c++) n = v3add(n, v3mul(dg.ax[c], v3dot(dd, dg.ax[c]) * (1 + ((&sv.x)[c] - 1) * wt)));
                 w = n;
             }
-            ob_->m.p[e->vi[j]] = m4_pt(iM, w);
+            V3 lp = m4_pt(iM, w);
+            if (e->seam[j]) (&lp.x)[e->ax] = (&e->p0[j].x)[e->ax];   /* on the mirror plane: stay there */
+            ob_->m.p[e->vi[j]] = lp;
+        }
+        for (int j = 0; j < e->nf; j++) {
+            V3 q = ob_->m.p[e->vi[e->fsrc[j]]];
+            (&q.x)[e->ax] = -(&q.x)[e->ax];
+            ob_->m.p[e->fv[j]] = q;
         }
     }
     dg.cur = v3add(dg.piv, delta);
@@ -1751,6 +1969,10 @@ static void drag_end(void)
         if (dg.dirty && mode != M_OBJ) ob[dg.e[k].obj].prim.type = PRIM_NONE;
         free(dg.e[k].vi);
         free(dg.e[k].p0);
+        free(dg.e[k].w);
+        free(dg.e[k].seam);
+        free(dg.e[k].fv);
+        free(dg.e[k].fsrc);
     }
     free(dg.e);
     dg.e = NULL;
@@ -2124,8 +2346,10 @@ enum {
     CM_BEVEL, CM_BRIDGE, CM_HARDEN, CM_SOFTEN,
     CM_ORTHO, CM_IMGFRONT, CM_IMGSIDE, CM_IMGTOP, CM_IMGCLEAR, CM_EXPORT_OBJ,
     CM_MANIPUP, CM_MANIPDOWN, CM_COMPTOG, CM_HOTKEYS,
+    CM_SYMOFF, CM_SYMX, CM_SYMY, CM_SYMZ, CM_SYMTOG, CM_SOFT, CM_MIRRORX, CM_MIRRORY, CM_MIRRORZ, CM_SELMIRROR,
+    CM_SUBDIV, CM_PREV1, CM_PREV2, CM_PREV3, CM_PREVTOG, CM_XRAY, CM_ISOLATE, CM_GRID, CM_EXPORT_GLB,
     CM_RECENT = 300,             /* + recent file index */
-    CM_THEME = 200               /* + theme index */
+    CM_THEME = 500               /* + theme index */
 };
 
 /* ---- hotkeys: each command can have two keys. The defaults are Maya's; Help > Hotkey Editor
@@ -2160,6 +2384,7 @@ static Bind binds[] = {
     { CM_GROW, "Selection", "Grow Selection", { VK_OEM_PERIOD }, { 0 } },
     { CM_SHRINK, "Selection", "Shrink Selection", { VK_OEM_COMMA }, { 0 } },
     { CM_LOOP, "Selection", "Select Edge Loop", { 0 }, { 0 } },
+    { CM_SELMIRROR, "Selection", "Mirror Selection", { 0 }, { 0 } },
     { CM_UNDO, "Edit", "Undo", { 'Z', KC_CTRL | 'Z' }, { 0 } },
     { CM_REDO, "Edit", "Redo", { KC_SHIFT | 'Z', KC_CTRL | 'Y' }, { 0 } },
     { CM_REPEAT, "Edit", "Repeat Last", { 'G' }, { 0 } },
@@ -2179,13 +2404,30 @@ static Bind binds[] = {
     { CM_TRIANG, "Mesh", "Triangulate", { 0 }, { 0 } },
     { CM_QUAD, "Mesh", "Quadrangulate", { 0 }, { 0 } },
     { CM_REVERSE, "Mesh", "Reverse Normals", { 0 }, { 0 } },
+    { CM_MIRRORX, "Mesh", "Mirror X", { 0 }, { 0 } },
+    { CM_MIRRORY, "Mesh", "Mirror Y", { 0 }, { 0 } },
+    { CM_MIRRORZ, "Mesh", "Mirror Z", { 0 }, { 0 } },
+    { CM_SUBDIV, "Mesh", "Smooth (subdivide)", { 0 }, { 0 } },
     { CM_FREEZE, "Modify", "Freeze Transformations", { 0 }, { 0 } },
     { CM_CENTERPIV, "Modify", "Center Pivot", { 0 }, { 0 } },
     { CM_RESETXF, "Modify", "Reset Transformations", { 0 }, { 0 } },
     { CM_SNAPGRID, "Modify", "Grid Snap On/Off", { 0 }, { 0 } },
     { CM_SNAPPOINT, "Modify", "Point Snap On/Off", { 0 }, { 0 } },
+    { CM_SYMTOG, "Modify", "Symmetry X On/Off", { 0 }, { 0 } },
+    { CM_SYMOFF, "Modify", "Symmetry Off", { 0 }, { 0 } },
+    { CM_SYMX, "Modify", "Symmetry X", { 0 }, { 0 } },
+    { CM_SYMY, "Modify", "Symmetry Y", { 0 }, { 0 } },
+    { CM_SYMZ, "Modify", "Symmetry Z", { 0 }, { 0 } },
+    { CM_SOFT, "Modify", "Soft Select On/Off", { 'B' }, { 0 } },
     { CM_WIRE, "Display", "Wireframe", { '4' }, { 0 } },
     { CM_SHADED, "Display", "Shaded", { '5' }, { 0 } },
+    { CM_PREV1, "Display", "Smooth Preview Off", { '1' }, { 0 } },
+    { CM_PREV2, "Display", "Smooth Preview + Cage", { '2' }, { 0 } },
+    { CM_PREV3, "Display", "Smooth Preview", { '3' }, { 0 } },
+    { CM_PREVTOG, "Display", "Smooth Preview On/Off", { 0 }, { 0 } },
+    { CM_XRAY, "Display", "X-Ray", { KC_CTRL | 'X' }, { 0 } },
+    { CM_ISOLATE, "Display", "Isolate Select", { KC_CTRL | '1' }, { 0 } },
+    { CM_GRID, "Display", "Grid", { 0 }, { 0 } },
     { CM_HARD, "Display", "Hard Shade", { 0 }, { 0 } },
     { CM_SMOOTH, "Display", "Smooth Shade", { 0 }, { 0 } },
     { CM_AUTOSMOOTH, "Display", "Auto Smooth", { 0 }, { 0 } },
@@ -2208,6 +2450,7 @@ static Bind binds[] = {
     { CM_EXPORT, "File", "Save", { KC_CTRL | 'S' }, { 0 } },
     { CM_EXPORT_AS, "File", "Save As", { KC_CTRL | KC_SHIFT | 'S' }, { 0 } },
     { CM_EXPORT_OBJ, "File", "Export OBJ", { 0 }, { 0 } },
+    { CM_EXPORT_GLB, "File", "Export glTF (.glb)", { 0 }, { 0 } },
     { CM_HELP, "Help", "Hotkey List", { VK_F1 }, { 0 } },
     { CM_HOTKEYS, "Help", "Hotkey Editor", { 0 }, { 0 } },
 };
@@ -2309,7 +2552,7 @@ static void cmd_select_all(int invert)
 {
     for (int i = 0; i < nob; i++) {
         Obj *o = &ob[i];
-        if (o->hidden) continue;
+        if (gone(o)) continue;
         if (mode == M_OBJ) {
             o->sel = invert ? !o->sel : 1;
             if (o->sel) o->order = ++stamp;
@@ -2832,13 +3075,14 @@ static int file_dlg(int save, char *path)
     memset(&of, 0, sizeof of);
     of.lStructSize = sizeof of;
     of.hwndOwner = hMain;
-    of.lpstrFilter = save == 2 ? "Wavefront OBJ (*.obj)\0*.obj\0All files\0*.*\0"
+    of.lpstrFilter = save == 3 ? "glTF binary (*.glb)\0*.glb\0All files\0*.*\0"
+                   : save == 2 ? "Wavefront OBJ (*.obj)\0*.obj\0All files\0*.*\0"
                    : save ? "tuff3d scene (*.tuff)\0*.tuff\0Wavefront OBJ (*.obj)\0*.obj\0"
                    : "3D files (*.tuff, *.obj, *.mlt)\0*.tuff;*.obj;*.mlt\0tuff3d scene (*.tuff)\0*.tuff\0"
                      "Wavefront OBJ (*.obj)\0*.obj\0Maya LT scene (*.mlt)\0*.mlt\0All files\0*.*\0";
     of.lpstrFile = path;
     of.nMaxFile = MAX_PATH;
-    of.lpstrDefExt = save == 2 ? "obj" : "tuff";
+    of.lpstrDefExt = save == 3 ? "glb" : save == 2 ? "obj" : "tuff";
     of.nFilterIndex = save == 1 && has_ext(path, ".obj") ? 2 : 1;
     of.Flags = save ? OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST : OFN_FILEMUSTEXIST;
     if (!(save ? GetSaveFileNameA(&of) : GetOpenFileNameA(&of))) return 0;
@@ -2875,6 +3119,7 @@ static int tuff_save(const char *path, int selOnly)
         fprintf(f, "object %s\n", o->name);
         fprintf(f, "xform %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n", o->t.x, o->t.y, o->t.z, o->r.x, o->r.y, o->r.z, o->s.x, o->s.y, o->s.z);
         fprintf(f, "shade %.9g\nhidden %d\n", o->nangle, o->hidden);
+        if (o->smooth) fprintf(f, "smooth %d\n", o->smooth);
         fprintf(f, "prim %d %.9g %.9g %.9g %d %d %d %.9g %.9g %d %d %d %d %d %.9g %d %d %.9g %.9g %d %d\n", q->type,
                 q->w, q->h, q->d, q->sw, q->sh, q->sd, q->cr, q->ch, q->csides, q->chseg, q->ccap, q->ctop, q->cbot,
                 q->sr, q->scols, q->srows, q->pw, q->pd, q->psw, q->psd);
@@ -2940,6 +3185,9 @@ static int tuff_load(const char *path, int camera, int images)
             sscanf(line + 6, "%f %f %f %f %f %f %f %f %f", &o->t.x, &o->t.y, &o->t.z, &o->r.x, &o->r.y, &o->r.z, &o->s.x, &o->s.y, &o->s.z);
         } else if (!strncmp(line, "shade ", 6)) {
             c->o.nangle = (float)atof(line + 6);
+        } else if (!strncmp(line, "smooth ", 7)) {
+            int sm = atoi(line + 7);
+            c->o.smooth = sm >= 0 && sm <= 2 ? sm : 0;
         } else if (!strncmp(line, "hidden ", 7)) {
             c->o.hidden = atoi(line + 7) != 0;
         } else if (!strncmp(line, "prim ", 5)) {
@@ -2990,6 +3238,7 @@ static int tuff_load(const char *path, int camera, int images)
         o->m = mesh_from_arrays(c->nv, c->p, c->c, c->nf, c->fo, c->fi);
         if (c->ne) mesh_set_eh(&o->m, c->eh, c->ne);
         o->sel = o->hil = 0;
+        o->iso = 1;
         o->order = ++stamp;
         tobj_free(c);
         n++;
@@ -3082,6 +3331,7 @@ static void load_file(const char *path, int replace)
         if (replace) {
             for (int i = 0; i < nob; i++) mesh_free(&ob[i].m);
             nob = 0;
+            isoOn = 0;
             for (int i = 0; i < 3; i++) img_clear(i);
         }
         set_mode(M_OBJ);
@@ -4019,6 +4269,121 @@ static void hotkey_editor(void)
     SetFocus(hKeys);
 }
 
+/* ---- character modeling helpers: mirror, smooth, symmetry, soft selection, isolate, glTF */
+
+static int count_active(void)
+{
+    int n = 0;
+    for (int i = 0; i < nob; i++) n += active(&ob[i]) && !gone(&ob[i]);
+    return n;
+}
+
+/* Mesh > Mirror: cut away the smaller half and mirror the other half over, welding the seam */
+static void cmd_mirror(int axis)
+{
+    static const char *an[] = { "X", "Y", "Z" };
+    char b[128];
+    if (!count_active()) { msg("Mirror: select objects first (or an object you are editing)"); return; }
+    undo_push("Mirror");
+    int made = 0;
+    for (int i = 0; i < nob; i++) {
+        Obj *o = &ob[i];
+        if (!active(o) || gone(o)) continue;
+        float tol = fmaxf(mergeDist, sym_tol(&o->m));
+        int r = mesh_mirror(&o->m, axis, 0, tol);
+        if (r) { made += r; o->prim.type = PRIM_NONE; }
+    }
+    if (!made) { undo_drop(); msg("Mirror: nothing to mirror"); return; }
+    snprintf(b, sizeof b, "Mirrored %d face(s) across the object's %s plane; the seam is welded (Merge Distance)", made, an[axis]);
+    msg(b);
+}
+
+/* Mesh > Smooth: one level of Catmull-Clark subdivision, for real */
+static void cmd_subdiv(void)
+{
+    if (!count_active()) { msg("Smooth: select objects first"); return; }
+    long nf = 0;
+    for (int i = 0; i < nob; i++) if (active(&ob[i]) && !gone(&ob[i])) nf += ob[i].m.fo[ob[i].m.nf];
+    if (nf > 2000000) { msg("Smooth: that would make over 2 million faces"); return; }
+    undo_push("Smooth");
+    nf = 0;
+    for (int i = 0; i < nob; i++) {
+        Obj *o = &ob[i];
+        if (!active(o) || gone(o)) continue;
+        Mesh n = mesh_subdivide(&o->m, 1);
+        mesh_free(&o->m);
+        o->m = n;
+        o->prim.type = PRIM_NONE;
+        nf += n.nf;
+    }
+    char b[96];
+    snprintf(b, sizeof b, "Smoothed: %ld faces now", nf);
+    msg(b);
+}
+
+/* 1 / 2 / 3: smooth mesh preview off / with the cage / on, for the selected objects */
+static void cmd_preview(int lvl)
+{
+    static const char *what[] = { "Smooth preview off", "Smooth preview with cage", "Smooth preview" };
+    int n = 0;
+    for (int i = 0; i < nob; i++)
+        if (active(&ob[i])) { ob[i].smooth = lvl; n++; }
+    if (!n) { msg("Smooth preview: select objects first"); return; }
+    modified = 1;
+    msg(what[lvl]);
+}
+
+static void cmd_isolate(void)
+{
+    if (isoOn) { isoOn = 0; msg("Isolate Select off: showing everything"); return; }
+    int n = 0;
+    for (int i = 0; i < nob; i++) { ob[i].iso = active(&ob[i]) && !ob[i].hidden; n += ob[i].iso; }
+    if (!n) { for (int i = 0; i < nob; i++) ob[i].iso = 1; msg("Isolate Select: select objects first"); return; }
+    isoOn = 1;
+    char b[96];
+    snprintf(b, sizeof b, "Isolating %d object(s) - Ctrl+1 again shows everything", n);
+    msg(b);
+}
+
+/* Select > Mirror Selection: add the mirror image of the selected components */
+static void cmd_sel_mirror(void)
+{
+    if (mode == M_OBJ) { msg("Mirror Selection: select components first"); return; }
+    int ax = symAxis ? symAxis - 1 : 0;
+    for (int i = 0; i < nob; i++) if (ob[i].hil && !gone(&ob[i])) sym_apply(&ob[i].m, NULL, ax);
+    msg(ax == 0 ? "Mirrored the selection across X" : ax == 1 ? "Mirrored the selection across Y" : "Mirrored the selection across Z");
+}
+
+/* File > Export glTF: the shown objects in world space with vertex colors and shading, for game
+   engines (Unity, Godot, Unreal, Roblox), Blender and the web */
+static void cmd_export_glb(void)
+{
+    char path[MAX_PATH], b[MAX_PATH + 64];
+    strcpy(path, g_path[0] ? g_path : g_suggest);
+    char *dot = strrchr(path, '.'), *sl = strrchr(path, '\\');
+    if (dot && (!sl || dot > sl)) *dot = 0;
+    if (path[0] && strlen(path) + 5 < MAX_PATH) strcat(path, ".glb");
+    if (!file_dlg(3, path)) return;
+    const Mesh **ms = malloc((nob + 1) * sizeof *ms);
+    M4 *mats = malloc((nob + 1) * sizeof *mats);
+    const char **names = malloc((nob + 1) * sizeof *names);
+    float *angles = malloc((nob + 1) * sizeof *angles);
+    int n = 0;
+    for (int i = 0; i < nob; i++) {
+        if (ob[i].hidden) continue;
+        ms[n] = &ob[i].m;
+        mats[n] = obj_mat(&ob[i]);
+        names[n] = ob[i].name;
+        angles[n] = ob[i].nangle;
+        n++;
+    }
+    int r = glb_save(path, n, ms, mats, names, angles);
+    free(ms); free(mats); free(names); free(angles);
+    if (r < 0) { MessageBoxA(hMain, "Could not write the file.", APP_NAME, MB_ICONERROR); return; }
+    snprintf(b, sizeof b, "Exported %d object(s) to %s", r, path);
+    msg(b);
+}
+
 static const char *HELP_TEXT =
     "Default hotkeys (Help > Hotkey Editor changes them)\n\n"
     "Navigation (Maya)\n"
@@ -4046,6 +4411,13 @@ static const char *HELP_TEXT =
     "  Target Weld\tDrag one vertex onto another\n"
     "  Insert Edge Loop\tClick an edge (yellow preview)\n"
     "  Multi-Cut\tClick points; Enter/RMB finish, Backspace, Esc, Ctrl+click = loop\n\n"
+    "Character modeling\n"
+    "  Modify > Symmetry X/Y/Z\tEdits and selections on one side mirror to the other\n"
+    "  B / B + drag\tSoft Select on/off / set its radius (colored falloff)\n"
+    "  Mesh > Mirror X/Y/Z\tMirror the bigger half over the other, seam welded\n"
+    "  1 / 2 / 3\tSmooth mesh preview off / with cage / on\n"
+    "  Mesh > Smooth\tSubdivide for real (Catmull-Clark)\n"
+    "  Ctrl+X / Ctrl+1\tX-Ray (see and select through) / isolate selected\n\n"
     "Edit\n"
     "  Ctrl+E / Ctrl+B\tExtrude / bevel (Bevel Width in the side panel)\n"
     "  Ctrl+D / Delete\tDuplicate / delete (edges and vertices: their faces join)\n"
@@ -4079,6 +4451,7 @@ static void do_cmd(int id)
         if (nob) undo_push("New Scene");
         for (int i = 0; i < nob; i++) mesh_free(&ob[i].m);
         nob = 0;
+        isoOn = 0;
         for (int i = 0; i < 3; i++) img_clear(i);
         mode = M_OBJ;
         g_path[0] = 0;
@@ -4115,6 +4488,29 @@ static void do_cmd(int id)
         break;
     }
     case CM_HUD: hudOn = !hudOn; break;
+    case CM_SYMOFF: case CM_SYMX: case CM_SYMY: case CM_SYMZ: case CM_SYMTOG: {
+        static const char *sn[] = { "Symmetry off", "Symmetry X: edits on one side mirror to the other (object space)",
+                                    "Symmetry Y: edits mirror top to bottom (object space)", "Symmetry Z: edits mirror front to back (object space)" };
+        symAxis = id == CM_SYMTOG ? (symAxis ? 0 : 1) : id - CM_SYMOFF;
+        msg(sn[symAxis]);
+        break;
+    }
+    case CM_SOFT: {
+        char b[96];
+        softOn = !softOn;
+        snprintf(b, sizeof b, "Soft Select on (radius %.3g) - B + drag sets the radius", softRad);
+        msg(softOn ? b : "Soft Select off");
+        break;
+    }
+    case CM_MIRRORX: case CM_MIRRORY: case CM_MIRRORZ: cmd_mirror(id - CM_MIRRORX); break;
+    case CM_SELMIRROR: cmd_sel_mirror(); break;
+    case CM_SUBDIV: cmd_subdiv(); break;
+    case CM_PREV1: case CM_PREV2: case CM_PREV3: cmd_preview(id == CM_PREV1 ? 0 : id == CM_PREV2 ? 2 : 1); break;
+    case CM_PREVTOG: { Obj *l = lead(); cmd_preview(l && l->smooth ? 0 : 1); break; }
+    case CM_XRAY: xray = !xray; msg(xray ? "X-Ray on: see and select through the model" : "X-Ray off"); break;
+    case CM_ISOLATE: cmd_isolate(); break;
+    case CM_GRID: gridOn = !gridOn; break;
+    case CM_EXPORT_GLB: cmd_export_glb(); break;
     case CM_COMPTOG: set_mode(mode == M_OBJ ? lastComp : M_OBJ); break;
     case CM_HOTKEYS: hotkey_editor(); break;
     case CM_MANIPUP: case CM_MANIPDOWN: {
@@ -4206,7 +4602,8 @@ static void do_cmd(int id)
     }
     }
     if ((id >= CM_DELETE && id <= CM_MERGE) || id == CM_APPLYCOL || id == CM_GROW || id == CM_SHRINK ||
-        (id >= CM_FREEZE && id <= CM_RESETXF) || id == CM_FILLHOLE || (id >= CM_REVERSE && id <= CM_SOFTEN))
+        (id >= CM_FREEZE && id <= CM_RESETXF) || id == CM_FILLHOLE || (id >= CM_REVERSE && id <= CM_SOFTEN) ||
+        (id >= CM_MIRRORX && id <= CM_SUBDIV))
         lastCmd = id;
     refresh_all();
 }
@@ -4221,7 +4618,7 @@ enum {
     PF_NANGLE,
     PF_PW, PF_PD, PF_PSW, PF_PSD,
     PF_OPA, PF_RAD, PF_COLOR, PF_APPLY,
-    PF_MERGED, PF_BEVELW, PF_BRIDGED,
+    PF_MERGED, PF_BEVELW, PF_BRIDGED, PF_SOFT, PF_SOFTR, PF_SMOOTHL,
     PF_IMG   /* + plane * 4 + (size, offset x, offset y, opacity) */
 };
 enum { RK_HEAD = 1, RK_FLOAT, RK_INT, RK_BOOL, RK_COLOR, RK_BUTTON, RK_NAME, RK_TIP };
@@ -4239,6 +4636,7 @@ static float *fld_f(int id)
     if (id == PF_RAD) return &paintRad;
     if (id == PF_MERGED) return &mergeDist;
     if (id == PF_BEVELW) return &bevelW;
+    if (id == PF_SOFTR) return &softRad;
     if (id >= PF_IMG && id < PF_IMG + 12) {
         ImgPlane *q = &img[(id - PF_IMG) / 4];
         float *f[4] = { &q->size, &q->ox, &q->oy, &q->opa };
@@ -4266,6 +4664,8 @@ static int *fld_i(int id)
 {
     Obj *o = panelObj >= 0 && panelObj < nob ? &ob[panelObj] : NULL;
     if (id == PF_BRIDGED) return &bridgeDivs;
+    if (id == PF_SOFT) return &softOn;
+    if (id == PF_SMOOTHL) return &smoothLvl;
     if (!o) return NULL;
     switch (id) {
     case PF_CSW: return &o->prim.sw;
@@ -4376,6 +4776,10 @@ static void panel_build(void)
     add_row(RK_FLOAT, PF_MERGED, "Merge Distance");
     add_row(RK_FLOAT, PF_BEVELW, "Bevel Width");
     add_row(RK_INT, PF_BRIDGED, "Bridge Divisions");
+    add_row(RK_HEAD, 0, "Sculpting Aids");
+    add_row(RK_BOOL, PF_SOFT, "Soft Select (B)");
+    add_row(RK_FLOAT, PF_SOFTR, "Falloff Radius");
+    add_row(RK_INT, PF_SMOOTHL, "Smooth Divs");
     for (int i = 0; i < 3; i++) {
         static const char *lab[4] = { "Size", "Offset X", "Offset Y", "Opacity" };
         char b[40];
@@ -4449,6 +4853,7 @@ static void panel_set(int r, double v)
         if (id == PF_OPA) { paintOpa = (float)(v < 0 ? 0 : v > 1 ? 1 : v); return; }
         if (id == PF_RAD) { paintRad = (float)(v < 1 ? 1 : v > 2000 ? 2000 : v); return; }
         if (id == PF_MERGED) { mergeDist = (float)(v < 0 ? 0 : v > 1e4 ? 1e4 : v); return; }
+        if (id == PF_SOFTR) { softRad = (float)(v < 1e-4 ? 1e-4 : v > 1e4 ? 1e4 : v); return; }
         if (id >= PF_IMG) {
             float *f = fld_f(id);
             int k = (id - PF_IMG) % 4;
@@ -4472,6 +4877,8 @@ static void panel_set(int r, double v)
         *fld_f(id) = (float)v;
     } else {
         if (id == PF_BRIDGED) { bridgeDivs = v < 0 ? 0 : v > 50 ? 50 : (int)v; live_redo(CM_BRIDGE); return; }
+        if (id == PF_SOFT) { softOn = v != 0; return; }
+        if (id == PF_SMOOTHL) { smoothLvl = v < 1 ? 1 : v > 3 ? 3 : (int)v; return; }
         *fld_i(id) = (int)v;
     }
     prim_rebuild(&ob[panelObj]);
@@ -4724,7 +5131,13 @@ static const Tool tbItems[] = {
     { "Delete", "Del", CM_DELETE, "Delete the selected objects or faces" }, { 0 },
     { "Grid Snap", "X", CM_SNAPGRID, "Toggle snapping moves to the grid (or hold X while dragging)" },
     { "Point Snap", "V", CM_SNAPPOINT, "Toggle snapping moves onto vertices (or hold V while dragging)" }, { 0 },
+    { "Symmetry", "", CM_SYMTOG, "Symmetry X: moving, rotating, scaling and selecting on one side mirrors to the other (Modify menu: Y / Z)" },
+    { "Soft Sel", "B", CM_SOFT, "Soft Select: nearby vertices follow with a falloff; B + drag sets the radius (shown in color)" },
+    { "Mirror", "", CM_MIRRORX, "Mirror X: replace the smaller half with a mirror of the other half, seam welded (Mesh menu: Y / Z)" }, { 0 },
     { "Wire", "4 / 5", CM_WIRETOG, "Toggle wireframe (4) and shaded (5) display" },
+    { "X-Ray", "Ctrl+X", CM_XRAY, "X-Ray: see the reference images and the back of the model through it; selects through too" },
+    { "Smooth Mesh", "1 / 3", CM_PREVTOG, "Smooth mesh preview of the selected objects (1 off, 2 with cage, 3 on); you still edit the cage" },
+    { "Isolate", "Ctrl+1", CM_ISOLATE, "Isolate Select: show only the selected objects (again to show everything)" },
     { "Hard", "", CM_HARD, "Hard Shade: every edge looks sharp (faceted)" },
     { "Smooth", "", CM_SMOOTH, "Smooth Shade: every edge looks soft" },
     { "Auto", "", CM_AUTOSMOOTH, "Auto Smooth: edges sharper than the Normal Angle (side panel) stay hard" },
@@ -4749,6 +5162,11 @@ static int tb_on(int cmd)
     if (cmd == CM_WIRETOG) return wire;
     if (cmd == CM_SNAPGRID) return snapGrid;
     if (cmd == CM_SNAPPOINT) return snapPoint;
+    if (cmd == CM_SYMTOG) return symAxis != 0;
+    if (cmd == CM_SOFT) return softOn;
+    if (cmd == CM_XRAY) return xray;
+    if (cmd == CM_ISOLATE) return isoOn;
+    if (cmd == CM_PREVTOG) { Obj *l = lead(); return l && l->smooth; }
     return 0;
 }
 
@@ -4883,7 +5301,7 @@ static void status_text(void)
     static const char *tn[] = { "Select tool", "Move tool", "Rotate tool", "Scale tool", "Paint tool", "Target Weld", "Insert Edge Loop", "Multi-Cut" };
     static const char *hint[] = {
         "Click to select, drag for a box. Shift: toggle, Ctrl: remove, Ctrl+Shift: add. Alt+drag: orbit/pan/zoom",
-        "Drag a handle to move. Hold X: grid snap, V: point snap, Ctrl+handle: other two axes, Esc: cancel",
+        "Drag a handle to move. Hold X: grid snap, V: point snap, Ctrl+handle: other two axes, B+drag: soft radius, Esc: cancel",
         "Drag a ring to rotate. Hold J: 15 degree steps. Esc cancels the drag",
         "Drag a handle to scale. Drag components past the center to flatten them. Esc cancels",
         "Drag over a mesh to paint. B+drag: brush size. Color, opacity and radius are in the side panel",
@@ -4939,6 +5357,12 @@ static void status_update(void)
     CheckMenuItem(hMenu, CM_ORTHO, MF_BYCOMMAND | (ortho ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(hMenu, CM_SNAPGRID, MF_BYCOMMAND | (snapGrid ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(hMenu, CM_SNAPPOINT, MF_BYCOMMAND | (snapPoint ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuRadioItem(hMenu, CM_SYMOFF, CM_SYMZ, CM_SYMOFF + symAxis, MF_BYCOMMAND);
+    CheckMenuItem(hMenu, CM_SOFT, MF_BYCOMMAND | (softOn ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(hMenu, CM_XRAY, MF_BYCOMMAND | (xray ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(hMenu, CM_GRID, MF_BYCOMMAND | (gridOn ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(hMenu, CM_ISOLATE, MF_BYCOMMAND | (isoOn ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuRadioItem(hMenu, CM_PREV1, CM_PREV3, !l ? CM_PREV1 : l->smooth == 1 ? CM_PREV3 : l->smooth == 2 ? CM_PREV2 : CM_PREV1, MF_BYCOMMAND);
     char u[96], k[48];
     cmd_key(CM_UNDO, k, sizeof k);
     snprintf(u, sizeof u, "&Undo%s%s%s%s", nundo ? " " : "", nundo ? undo_s[nundo - 1].what : "", k[0] ? "\t" : "", k);
@@ -5162,7 +5586,7 @@ static void fmt_int(char *b, int v)
 }
 
 /* scene totals and selected counts, recounted only after a change */
-static struct { unsigned gen; int tot[5], sel[5]; } hc;
+static struct { unsigned gen; int tot[5], sel[5], hasSize; V3 size; } hc;
 
 static void hud_counts(void)
 {
@@ -5171,14 +5595,18 @@ static void hud_counts(void)
     for (int i = 0; i < nob; i++) {
         Obj *o = &ob[i];
         Mesh *m = &o->m;
-        if (o->hidden) continue;
-        hc.tot[0] += m->nv; hc.tot[1] += m->ne; hc.tot[2] += m->nf; hc.tot[3] += cache_get(i)->ntri; hc.tot[4]++;
+        if (gone(o)) continue;
+        hc.tot[0] += m->nv; hc.tot[1] += m->ne; hc.tot[2] += m->nf; hc.tot[4]++;
+        for (int f = 0; f < m->nf; f++) hc.tot[3] += m->fo[f + 1] - m->fo[f] - 2;
         hc.sel[4] += active(o);
         if (mode == M_OBJ || !o->hil) continue;
         for (int v = 0; v < m->nv && shows(M_VERT); v++) hc.sel[0] += m->vs[v] != 0;
         for (int e = 0; e < m->ne && shows(M_EDGE); e++) hc.sel[1] += m->es[e] != 0;
         for (int f = 0; f < m->nf && shows(M_FACE); f++) hc.sel[2] += m->fs[f] != 0;
     }
+    V3 a, b;
+    hc.hasSize = sel_bbox(&a, &b, 0);
+    hc.size = v3sub(b, a);
     hc.gen = geoGen;
 }
 
@@ -5198,6 +5626,21 @@ static void draw_hud(void)
             text_at(c2 + 10 * ds, y, b, GOLD3, 1);
         }
     }
+    if (hc.hasSize) {   /* the selection's bounding box, for checking proportions */
+        char s[96];
+        snprintf(s, sizeof s, "%.3g x %.3g x %.3g", nz(hc.size.x), nz(hc.size.y), nz(hc.size.z));
+        text_at(x, y, "Size", GREY3, .9f);
+        text_at(x + text_w("Objects") + 12 * ds, y, s, WHITE3, .95f);
+        y += lh;
+    }
+    const char *modes[4];
+    int nmode = 0;
+    static const char *symName[] = { "", "Symmetry X", "Symmetry Y", "Symmetry Z" };
+    if (symAxis) modes[nmode++] = symName[symAxis];
+    if (softOn) modes[nmode++] = "Soft Select";
+    if (xray) modes[nmode++] = "X-Ray";
+    if (isoOn) modes[nmode++] = "Isolate";
+    for (int i = 0; i < nmode; i++, y += lh) text_at(x, y, modes[i], GOLD3, .95f);
 }
 
 /* centered tips while the scene is empty */
@@ -5251,6 +5694,29 @@ static HCURSOR view_cursor(void)
     return LoadCursor(NULL, c);
 }
 
+/* drag weights of each hilited object, shown as colored vertices while symmetry or soft
+   selection is on; rebuilt after every edit or selection change */
+static float **softW;
+static int nsoftW;
+static unsigned softGen;
+
+static void soft_cache(void)
+{
+    if (softGen == geoGen && nsoftW == nob) return;
+    for (int i = 0; i < nsoftW; i++) free(softW[i]);
+    free(softW);
+    softW = calloc(nob + 1, sizeof *softW);
+    nsoftW = nob;
+    softGen = geoGen;
+    if (mode == M_OBJ || (!softOn && !symAxis)) return;
+    for (int i = 0; i < nob; i++) {
+        int *pt;
+        if (!ob[i].hil || gone(&ob[i])) continue;
+        softW[i] = drag_weights(&ob[i], &pt);
+        free(pt);
+    }
+}
+
 static void render(void)
 {
     cam_update();
@@ -5280,22 +5746,30 @@ static void render(void)
     glEnable(GL_COLOR_MATERIAL);
     glEnable(GL_NORMALIZE);
     load_view();
-    draw_grid();
+    if (gridOn) draw_grid();
     draw_images();
+    soft_cache();
 
     for (int i = 0; i < nob; i++) {
         Obj *o = &ob[i];
         Mesh *m = &o->m;
         M4 M = obj_mat(o);
         int hil = mode != M_OBJ && o->hil;
-        if (o->hidden) continue;
+        if (gone(o)) continue;
         glPushMatrix();
         glMultMatrixf(M.m);
         if (!wire) {
             glEnable(GL_LIGHTING);
             glEnable(GL_POLYGON_OFFSET_FILL);
             glPolygonOffset(1, 1);
+            if (xray) {   /* see-through: blend, and let what is behind show (and stay pickable) */
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                glDepthMask(GL_FALSE);
+            }
             draw_cached(i, 1);
+            glDepthMask(GL_TRUE);
+            glDisable(GL_BLEND);
             glDisable(GL_POLYGON_OFFSET_FILL);
             glDisable(GL_LIGHTING);
         } else if (hil && shows(M_FACE)) {
@@ -5323,6 +5797,19 @@ static void render(void)
                 draw_edges(m, 1);
                 glLineWidth(1);
             }
+            if (i < nsoftW && softW[i]) {
+                /* what a drag moves besides the selection: the mirror image (symmetry) and the soft
+                   falloff, yellow (moves fully) through orange to red (barely moves) */
+                glPointSize(5 * ds);
+                glBegin(GL_POINTS);
+                for (int v = 0; v < m->nv; v++) {
+                    float w = softW[i][v];
+                    if (w <= 0 || (m->vs[v] && shows(M_VERT))) continue;
+                    glColor3f(1, 0.15f + 0.85f * w, 0.1f * w);
+                    glVertex3fv(&m->p[v].x);
+                }
+                glEnd();
+            }
             if (shows(M_VERT)) {
                 glPointSize(4 * ds);
                 glColor3f(0.75f, 0.1f, 0.75f);
@@ -5341,7 +5828,7 @@ static void render(void)
             if (l == o) glColor3f(0.26f, 1, 0.64f);
             else glColor3fv(th.sel2);
             draw_all_edges(m);
-        } else if (wire) {
+        } else if (wire || o->smooth == 2) {
             glColor3fv(th.wire);
             draw_all_edges(m);
         }
@@ -5392,6 +5879,14 @@ static void render(void)
         glVertex2f(curx + .5f, cury + .5f); glVertex2f(mx0 + .5f, cury + .5f);
         glEnd();
         glDisable(GL_LINE_STIPPLE);
+    }
+    if (dk == D_SOFTR) {
+        sel_cache();
+        float r = softRad / wpp(selc.any ? selc.piv : coi);
+        glColor3f(1, .6f, .1f);
+        glBegin(GL_LINE_LOOP);
+        for (int k = 0; k < 64; k++) glVertex2f(mx0 + r * cosf(2 * PI_F * k / 64), my0 + r * sinf(2 * PI_F * k / 64));
+        glEnd();
     }
     if (tool == T_PAINT) {
         float cx = dk == D_BRUSH ? (float)mx0 : (float)curx, cy = dk == D_BRUSH ? (float)my0 : (float)cury;
@@ -5508,8 +6003,8 @@ static void end_drag(int cancel)
 {
     int k = dk;
     dk = D_NONE;
-    if (k == D_PEND && !cancel) select_click(mx0, my0, selMod);
-    else if (k == D_MARQ && !cancel) select_rect(mx0, my0, curx, cury, selMod);
+    if (k == D_PEND && !cancel) { sym_sel_begin(); select_click(mx0, my0, selMod); sym_sel_end(); }
+    else if (k == D_MARQ && !cancel) { sym_sel_begin(); select_rect(mx0, my0, curx, cury, selMod); sym_sel_end(); }
     else if (k == D_MANIP) drag_end();
     else if (k == D_PAINT) paint_end();
     else if (k == D_WELD) weld_end(cancel);
@@ -5539,9 +6034,11 @@ static int dbl_click(int x, int y)
     int o, k, i;
     cam_update();
     if (!pick_comp(x, y, &o, &k, &i) || k != M_EDGE) return 0;
+    sym_sel_begin();
     if (!key(VK_SHIFT) && !key(VK_CONTROL)) clear_sel();
     char b[64];
     snprintf(b, sizeof b, "Edge loop: %d edges", mesh_edge_loop(&ob[o].m, i));
+    sym_sel_end();
     msg(b);
     refresh_all();
     return 1;
@@ -5557,6 +6054,7 @@ static void handle_key(WPARAM wp)
         refresh_all();
         return;
     }
+    if (wp == 'B' && tool == T_PAINT) return;   /* B is held for the brush size there */
     int code = (int)wp | (ctrl ? KC_CTRL : 0) | (shift ? KC_SHIFT : 0);
     for (int i = 0; i < NBIND && !id; i++)
         if (binds[i].key[0] == code || binds[i].key[1] == code) id = binds[i].cmd;
@@ -5627,6 +6125,10 @@ static LRESULT CALLBACK ViewProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         tween.on = 0;
         if (key(VK_MENU)) {
             dk = btn == 0 ? D_TUMBLE : btn == 1 ? D_PAN : D_DOLLY;
+        } else if (btn < 2 && key('B') && tool != T_PAINT && mode != M_OBJ) {
+            dk = D_SOFTR;   /* B + drag: soft selection radius */
+            rad0 = softRad;
+            softOn = 1;
         } else if (btn == 2 && !(tool == T_CUT && mc.n)) {
             marking_menu(x, y);
             return 0;
@@ -5705,6 +6207,16 @@ static LRESULT CALLBACK ViewProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             wd.tgt = t == wd.v ? -1 : t;
             break;
         }
+        case D_SOFTR:
+            softRad = rad0 * expf((x - mx0) * 0.01f / ds);
+            if (softRad < 1e-4f) softRad = 1e-4f;
+            if (softRad > 1e4f) softRad = 1e4f;
+            snprintf(g_msg, sizeof g_msg, "Soft select radius %.3g", softRad);
+            msgT = GetTickCount();
+            geo_changed();
+            panel_sync();
+            status_text();
+            break;
         case D_BRUSH:
             paintRad = rad0 + (x - mx0) / ds;
             if (paintRad < 1) paintRad = 1;
@@ -5789,6 +6301,7 @@ static HMENU build_menu(void)
     AppendMenuA(m, MF_STRING, CM_EXPORT_AS, "Save &As...\tCtrl+Shift+S");
     AppendMenuA(m, MF_STRING, CM_EXPORT_OBJ, "&Export OBJ...");
     AppendMenuA(m, MF_STRING, CM_EXPORT_SEL, "Export Se&lection as OBJ...");
+    AppendMenuA(m, MF_STRING, CM_EXPORT_GLB, "Export &glTF (.glb) for games...");
     AppendMenuA(m, MF_SEPARATOR, 0, NULL);
     AppendMenuA(m, MF_STRING, CM_EXIT, "E&xit");
     AppendMenuA(bar, MF_POPUP, (UINT_PTR)m, "&File");
@@ -5821,6 +6334,7 @@ static HMENU build_menu(void)
     AppendMenuA(m, MF_STRING, CM_GROW, "&Grow Selection\t>");
     AppendMenuA(m, MF_STRING, CM_SHRINK, "S&hrink Selection\t<");
     AppendMenuA(m, MF_STRING, CM_LOOP, "Edge &Loop\tdouble-click edge");
+    AppendMenuA(m, MF_STRING, CM_SELMIRROR, "&Mirror Selection");
     AppendMenuA(m, MF_SEPARATOR, 0, NULL);
     AppendMenuA(m, MF_STRING, CM_TOVERT, "Convert to Ve&rtices\tCtrl+F9");
     AppendMenuA(m, MF_STRING, CM_TOEDGE, "Convert to E&dges\tCtrl+F10");
@@ -5836,6 +6350,11 @@ static HMENU build_menu(void)
     AppendMenuA(m, MF_STRING, CM_TRIANG, "&Triangulate");
     AppendMenuA(m, MF_STRING, CM_QUAD, "&Quadrangulate");
     AppendMenuA(m, MF_STRING, CM_REVERSE, "&Reverse Normals");
+    AppendMenuA(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(m, MF_STRING, CM_MIRRORX, "Mirror &X (weld the seam)");
+    AppendMenuA(m, MF_STRING, CM_MIRRORY, "Mirror &Y");
+    AppendMenuA(m, MF_STRING, CM_MIRRORZ, "Mirror &Z");
+    AppendMenuA(m, MF_STRING, CM_SUBDIV, "Sm&ooth (subdivide)");
     AppendMenuA(bar, MF_POPUP, (UINT_PTR)m, "&Mesh");
     m = CreatePopupMenu();
     AppendMenuA(m, MF_STRING, CM_EXTRUDE, "&Extrude\tCtrl+E");
@@ -5856,6 +6375,12 @@ static HMENU build_menu(void)
     AppendMenuA(m, MF_SEPARATOR, 0, NULL);
     AppendMenuA(m, MF_STRING, CM_SNAPGRID, "Snap to &Grid\thold X");
     AppendMenuA(m, MF_STRING, CM_SNAPPOINT, "Snap to &Point\thold V");
+    AppendMenuA(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(m, MF_STRING, CM_SYMOFF, "S&ymmetry Off");
+    AppendMenuA(m, MF_STRING, CM_SYMX, "Symmetry &X");
+    AppendMenuA(m, MF_STRING, CM_SYMY, "Symmetry Y");
+    AppendMenuA(m, MF_STRING, CM_SYMZ, "Symmetry Z");
+    AppendMenuA(m, MF_STRING, CM_SOFT, "S&oft Select\tB");
     AppendMenuA(bar, MF_POPUP, (UINT_PTR)m, "Mo&dify");
     m = CreatePopupMenu();
     AppendMenuA(m, MF_STRING, CM_TSEL, "&Select Tool\tQ");
@@ -5874,6 +6399,13 @@ static HMENU build_menu(void)
     m = CreatePopupMenu();
     AppendMenuA(m, MF_STRING, CM_WIRE, "&Wireframe\t4");
     AppendMenuA(m, MF_STRING, CM_SHADED, "&Shaded\t5");
+    AppendMenuA(m, MF_STRING, CM_XRAY, "&X-Ray\tCtrl+X");
+    AppendMenuA(m, MF_STRING, CM_GRID, "&Grid");
+    AppendMenuA(m, MF_STRING, CM_ISOLATE, "&Isolate Select\tCtrl+1");
+    AppendMenuA(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(m, MF_STRING, CM_PREV1, "Smooth Preview &Off\t1");
+    AppendMenuA(m, MF_STRING, CM_PREV2, "Smooth Preview with &Cage\t2");
+    AppendMenuA(m, MF_STRING, CM_PREV3, "Smooth &Preview\t3");
     AppendMenuA(m, MF_SEPARATOR, 0, NULL);
     AppendMenuA(m, MF_STRING, CM_HARD, "Hard Shade");
     AppendMenuA(m, MF_STRING, CM_SMOOTH, "Smooth Shade");
@@ -6003,6 +6535,9 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         reg_set_int("ManipSize", (int)(manipSize * 1000));
         reg_set_int("MergeDist", (int)(mergeDist * 1e5f));
         reg_set_int("BevelWidth", (int)(bevelW * 1e5f));
+        reg_set_int("SoftRadius", (int)(softRad * 1e4f));
+        reg_set_int("SmoothDivs", smoothLvl);
+        reg_set_int("Grid", gridOn);
         autosave_remove();
         PostQuitMessage(0);
         return 0;
@@ -6032,6 +6567,11 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     mergeDist = reg_int("MergeDist", 1000) / 1e5f;
     bevelW = reg_int("BevelWidth", 10000) / 1e5f;
     if (bevelW <= 0) bevelW = 0.1f;
+    softRad = reg_int("SoftRadius", 10000) / 1e4f;
+    if (softRad < 1e-4f || softRad > 1e4f) softRad = 1;
+    smoothLvl = reg_int("SmoothDivs", 2);
+    if (smoothLvl < 1 || smoothLvl > 3) smoothLvl = 2;
+    gridOn = reg_int("Grid", 1);
     recent_load();
     binds_load();
 

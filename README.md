@@ -1,7 +1,7 @@
 # tuff3d
 
 A small, minimalist polygon modeler for Windows with Autodesk Maya's navigation and hotkeys.
-It is one ~420 KB exe with no installer, and it only uses DLLs that ship with Windows
+It is one ~450 KB exe with no installer, and it only uses DLLs that ship with Windows
 (OpenGL 1.1, GDI, GDI+ for reference images, common dialogs, shell drag and drop). It redraws only when something changes, so
 it sits at 0% CPU when idle. Meshes are drawn from cached vertex arrays that are only rebuilt after
 an edit, so tumbling and hovering stay fast on dense meshes.
@@ -38,6 +38,26 @@ Modeling
 - Modify menu: Freeze Transformations, Center Pivot, Reset Transformations
 - Vertex paint brush (color, opacity, radius) and "Apply Color to Selection" (tint by opacity)
 - Duplicate, delete objects or faces, hide / show objects
+
+Character modeling
+- Symmetry (Modify > Symmetry X / Y / Z, or the Symmetry button for X): moving, rotating and scaling
+  components on one side mirrors to the other across the object's own plane, and selecting on one
+  side selects the mirror image too, so Extrude, Bevel and the rest work on both halves. Vertices on
+  the seam stay on it, and the side you last clicked drives the edit
+- Soft Select (B): vertices near the selection follow it with a smooth falloff; B + drag sets the
+  radius (a circle shows it), and the falloff is shown on the vertices from yellow to red. Works with
+  symmetry. Falloff Radius is also in the side panel
+- Mirror (Mesh > Mirror X / Y / Z): keeps the bigger half, mirrors it over and welds the seam
+  (vertices within the Merge Distance of the plane are snapped onto it)
+- Smooth mesh preview (1 off / 2 with cage / 3 on, like Maya): shows the Catmull-Clark surface while
+  you keep editing the low-poly cage; Smooth Divs in the side panel. Mesh > Smooth subdivides for real
+- X-Ray (Ctrl+X): see-through shading, so reference images and the back of the model show through;
+  clicks and box selections reach through to the far side too
+- Isolate Select (Ctrl+1): show only the selected objects; Ctrl+1 again shows everything
+- Select > Mirror Selection adds the mirror image of the selected components
+- The heads-up display shows the selection's size (bounding box) for checking proportions, and which
+  of Symmetry / Soft Select / X-Ray / Isolate are on
+- Display > Grid turns the grid off (e.g. in front of a reference image)
 
 Selection
 - Objects, vertices, edges, faces, or Multi mode (F7): all three at once, like Maya's multi-component
@@ -82,6 +102,8 @@ Comfort
 - Help > Hotkey Editor: change any command's keys (two per command); menus and toolbar follow
 - Save scenes as `.tuff` (File > Save): everything is kept, including hidden objects, primitive
   settings, edge overrides, the camera and image planes. Autosave uses it too
+- Export glTF (File > Export glTF): a `.glb` with vertex colors, shading normals and object names, for
+  Unity, Godot, Unreal, Roblox Studio, Blender and the web (hidden objects are left out)
 - Export OBJ (world space, vertex colors written as `v x y z r g b`, shading written as `vn` normals)
   and open/import OBJ; Ctrl+S on an opened OBJ saves back to it. Shading comes back when you reopen the file, and smoothing groups from other
   apps' OBJs (`s 1` / `s off`) open smooth or hard
@@ -109,6 +131,9 @@ See [FEATURES.md](FEATURES.md) for a checklist of what's in and ideas for what c
 | hold X / V / J | Snap to grid / to vertices / rotation to 15° |
 | Esc while dragging | Cancel the drag |
 | + / - | Manipulator size |
+| B / B + drag | Soft Select on/off / soft select radius |
+| 1 / 2 / 3 | Smooth mesh preview off / with cage / on |
+| Ctrl+X / Ctrl+1 | X-Ray / Isolate Select |
 | Ctrl+E / Ctrl+B | Extrude / bevel |
 | Ctrl+D | Duplicate |
 | Delete / Ctrl+Delete | Delete objects or faces / delete edges or vertices (their faces join) |
@@ -124,7 +149,7 @@ See [FEATURES.md](FEATURES.md) for a checklist of what's in and ideas for what c
 | F1 | Hotkey list |
 
 Tools without a Maya default hotkey (Paint, Target Weld, Insert Edge Loop, Multi-Cut, Bridge, Merge,
-...) are in the toolbar and the Mesh / Edit Mesh / Tools menus; Help > Hotkey Editor can give them keys.
+Mirror, Symmetry, ...) are in the toolbar and the Mesh / Edit Mesh / Tools menus; Help > Hotkey Editor can give them keys.
 
 ## Maya LT scenes (.mlt)
 

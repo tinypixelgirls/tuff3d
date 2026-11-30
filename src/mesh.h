@@ -109,6 +109,24 @@ int mesh_bevel(Mesh *m, const unsigned char *emask, float width);    /* new face
    faces in between. Returns faces made, -1 if the selection is not two runs, -2 if they differ. */
 int mesh_bridge(Mesh *m, const unsigned char *emask, int divs);
 
+/* Catmull-Clark smoothing, 'levels' times (each level turns an n-gon into n quads). Faces keep their
+   selection; open borders stay on their outline and single-face corners stay put. */
+Mesh mesh_subdivide(const Mesh *m, int levels);
+/* Mirror across the object-space plane axis = 0 (0 X, 1 Y, 2 Z). side +1 / -1 keeps that half
+   (0: the half with more vertices); faces on the other half, and faces lying flat on the plane, are
+   removed, vertices within tol of the plane are snapped onto it and shared by both halves.
+   Returns how many faces were mirrored. */
+int mesh_mirror(Mesh *m, int axis, int side, float tol);
+/* partner[v]: the vertex at v's mirror image across axis = 0 (within tol), v itself on the plane,
+   -1 if there is none. Returns how many vertices have a partner. */
+int mesh_mirror_map(const Mesh *m, int axis, float tol, int *partner);
+/* edge and face partners from a vertex partner map (-1 where there is none) */
+void mesh_mirror_comps(const Mesh *m, const int *vp, int *ep, int *fp);
+
+/* glTF 2.0 binary: one node per mesh, world space positions, shading normals and vertex colors
+   (COLOR_0, linear). Returns how many meshes were written, -1 on error. */
+int glb_save(const char *path, int n, const Mesh *const *ms, const M4 *mats, const char *const *names, const float *angles);
+
 /* angles: per mesh normal angle (writes vn + s), or NULL for positions only */
 int obj_save(const char *path, int n, const Mesh *const *ms, const M4 *mats, const char *const *names, const float *angles);
 /* angles (may be NULL): per mesh normal angle from s lines or a tuff3d comment, -1 = not given */

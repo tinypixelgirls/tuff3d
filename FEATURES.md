@@ -45,29 +45,37 @@ Modeling tools (the big gaps compared to Maya)
 - [x] Combine / Separate objects
 - [x] Delete Edge / Vertex that also cleans up the faces (Ctrl+Delete in Maya)
 - [x] Merge vertices by distance and Target Weld
-- [ ] Mirror geometry, and live symmetry while moving components
-- [ ] Soft selection (B), falloff shown in color
+- [x] Mirror geometry, and live symmetry while moving components (selection mirrors too)
+- [x] Soft selection (B), falloff shown in color
 - [x] Reverse (flip) normals on selected faces
-- [ ] Smooth mesh (subdivide) and a smooth preview toggle (3 / 1 like Maya)
+- [x] Smooth mesh (subdivide) and a smooth preview toggle (3 / 1 like Maya)
 - [x] Harden / Soften selected edges, on top of the Normal Angle
 - [x] Triangulate / Quadrangulate
+
+Character modeling (next steps)
+- [ ] Creases: keep Harden Edge edges sharp in the smooth preview
+- [ ] Slide Edge Loop, and Relax / Smooth brush for organic shapes
+- [ ] Symmetry for Multi-Cut and Insert Edge Loop clicks
+- [ ] Simple skeleton / pose test (bones and weights) before export
 
 Quality of life
 - [x] Hard / Smooth / Auto Smooth buttons on the toolbar
 - [x] Orthographic front / side / top cameras
-- [ ] X-ray and backface culling toggles
-- [ ] Isolate Select (show only the selection)
+- [x] X-ray (Ctrl+X)
+- [ ] Backface culling toggle
+- [x] Isolate Select (show only the selection)
 - [ ] Outliner: a list of objects to select, rename, hide and reorder
 - [ ] Edit the pivot (D / Insert) and snap it to components
 - [ ] Type exact move / rotate / scale amounts for components
-- [ ] Selection size readout (bounding box in units)
+- [x] Selection size readout (bounding box in units)
 - [ ] Color swatches and an eyedropper for vertex paint
-- [ ] Grid size and spacing settings, grid on / off
+- [x] Grid on / off
+- [ ] Grid size and spacing settings
 - [x] Reference image planes for front / side / top
 - [ ] Viewport screenshot to PNG
 - [x] Hotkey editor
 
 Files
-- [ ] glTF (.glb) export with vertex colors, for game engines and the web
+- [x] glTF (.glb) export with vertex colors, for game engines and the web
 - [ ] Export each object to its own OBJ
 - [x] A native scene file (.tuff) that keeps everything: hidden objects, primitive settings, camera, image planes

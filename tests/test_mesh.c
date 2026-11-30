@@ -257,6 +257,107 @@ static void test_ops(void)
     mesh_free(&c);
 }
 
+/* smoothing, mirroring, symmetry maps and .glb export */
+static void test_model_tools(void)
+{
+    Prim p;
+    prim_defaults(&p, PRIM_CUBE);
+    Mesh c = mesh_prim(&p);
+    c.fs[0] = 1;
+    Mesh s = mesh_subdivide(&c, 1);
+    CHECK(s.nf == 24 && s.nv == 26 && closed_oriented(&s));
+    int sel = 0;
+    for (int f = 0; f < s.nf; f++) sel += s.fs[f];
+    CHECK(sel == 4);
+    float vol1 = volume(&s);
+    CHECK(vol1 > 0.3f && vol1 < 1);   /* shrinks toward a ball */
+    for (int v = 0; v < s.nv; v++) CHECK(fabsf(s.p[v].x) <= 0.5f + 1e-5f);
+    mesh_free(&s);
+    s = mesh_subdivide(&c, 2);
+    CHECK(s.nf == 96 && closed_oriented(&s) && volume(&s) < vol1);
+    mesh_free(&s);
+
+    /* a plane keeps its corners and outline */
+    prim_defaults(&p, PRIM_PLANE);
+    p.psw = 2; p.psd = 2;
+    Mesh pl = mesh_prim(&p);
+    s = mesh_subdivide(&pl, 1);
+    CHECK(s.nf == 16);
+    float mx = 0, mz = 0;
+    for (int v = 0; v < s.nv; v++) { mx = fmaxf(mx, s.p[v].x); mz = fmaxf(mz, s.p[v].z); CHECK(fabsf(s.p[v].y) < 1e-6f); }
+    CHECK(fabsf(mx - p.pw / 2) < 1e-5f && fabsf(mz - p.pd / 2) < 1e-5f);
+    mesh_free(&s);
+    mesh_free(&pl);
+
+    /* half a cube (x >= 0, open on the x = 0 side) mirrors into a whole closed cube */
+    prim_defaults(&p, PRIM_CUBE);
+    p.sw = 2;
+    Mesh h = mesh_prim(&p);
+    unsigned char fm[64] = { 0 };
+    for (int f = 0; f < h.nf; f++) fm[f] = mesh_fcenter(&h, f).x > 0;
+    Mesh half = mesh_subset(&h, fm);
+    mesh_free(&h);
+    CHECK(!closed_oriented(&half));
+    for (int v = 0; v < half.nv; v++) if (fabsf(half.p[v].x) < 1e-6f) half.p[v].x = 0.0005f;   /* a little off the seam */
+    CHECK(mesh_mirror(&half, 0, 0, 0.001f) == 5);
+    CHECK(half.nf == 10 && half.nv == 12 && closed_oriented(&half) && fabsf(volume(&half) - 1) < 1e-4f);
+
+    /* the mirrored cube is symmetric: every vertex, edge and face has a partner */
+    int vp[64], ep[64], fp[64];
+    CHECK(mesh_mirror_map(&half, 0, 1e-4f, vp) == half.nv);
+    int seam = 0;
+    for (int v = 0; v < half.nv; v++) {
+        seam += vp[v] == v;
+        CHECK(vp[vp[v]] == v);
+        CHECK(fabsf(half.p[vp[v]].x + half.p[v].x) < 1e-5f);
+    }
+    CHECK(seam == 4);
+    mesh_mirror_comps(&half, vp, ep, fp);
+    for (int e = 0; e < half.ne; e++) CHECK(ep[e] >= 0 && ep[ep[e]] == e);
+    for (int f = 0; f < half.nf; f++) CHECK(fp[f] >= 0 && fp[fp[f]] == f && fabsf(mesh_fcenter(&half, fp[f]).x + mesh_fcenter(&half, f).x) < 1e-5f);
+    /* move one vertex: it loses its partner */
+    half.p[vp[0] == 0 ? 1 : 0].y += 0.1f;
+    CHECK(mesh_mirror_map(&half, 0, 1e-4f, vp) == half.nv - 2);
+
+    /* mirror keeps the side with more vertices: a lopsided mesh mirrors its -X half */
+    for (int v = 0; v < half.nv; v++) half.p[v].x -= 0.5f;
+    CHECK(mesh_mirror(&half, 0, 0, 1e-4f) == 9);   /* the +X end cap lay on the plane and went */
+    CHECK(half.nf == 18 && closed_oriented(&half) && volume(&half) > 1.9f);
+    for (int v = 0; v < half.nv; v++) CHECK(fabsf(half.p[v].x) <= 1 + 1e-5f);
+
+    /* glb: header, chunk sizes and a parseable JSON chunk */
+    const Mesh *ms[1] = { &half };
+    M4 id = m4_id();
+    const char *nm[1] = { "half\"q\"" };
+    float ang[1] = { 30 };
+    CHECK(glb_save("test_out.glb", 1, ms, &id, nm, ang) == 1);
+    FILE *f = fopen("test_out.glb", "rb");
+    CHECK(f != NULL);
+    if (f) {
+        unsigned hd[5];
+        CHECK(fread(hd, 4, 5, f) == 5);
+        fseek(f, 0, SEEK_END);
+        long len = ftell(f);
+        CHECK(hd[0] == 0x46546C67u && hd[1] == 2 && (long)hd[2] == len && hd[3] % 4 == 0 && hd[4] == 0x4E4F534Au);
+        char *js = calloc(hd[3] + 1, 1);
+        fseek(f, 20, SEEK_SET);
+        CHECK(fread(js, 1, hd[3], f) == hd[3]);
+        CHECK(strstr(js, "\"COLOR_0\"") && strstr(js, "\"name\":\"half_q_\""));
+        unsigned bh[2];
+        CHECK(fread(bh, 4, 2, f) == 2 && bh[1] == 0x004E4942u && (long)(20 + hd[3] + 8 + bh[0]) == len);
+        int ntri = 0;
+        for (int k = 0; k < half.nf; k++) ntri += half.fo[k + 1] - half.fo[k] - 2;
+        char want[64];
+        snprintf(want, sizeof want, "\"count\":%d,\"type\":\"SCALAR\"", 3 * ntri);
+        CHECK(strstr(js, want) != NULL);
+        free(js);
+        fclose(f);
+    }
+    remove("test_out.glb");
+    mesh_free(&half);
+    mesh_free(&c);
+}
+
 int main(void)
 {
     Prim p;
@@ -551,6 +652,7 @@ int main(void)
     mesh_free(&m);
 
     test_ops();
+    test_model_tools();
     printf(fails ? "%d FAILED\n" : "all tests passed\n", fails);
     return fails != 0;
 }

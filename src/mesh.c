@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 #include "mesh.h"
 
 #define PI_F 3.14159265358979f
@@ -2128,4 +2129,329 @@ int obj_load(const char *path, Mesh **ms, char (**names)[32], float **angles)
     if (angles) *angles = r.angles;
     else free(r.angles);
     return r.nm;
+}
+
+/* ---------------------------------------------------------------- smooth (Catmull-Clark) */
+
+/* One Catmull-Clark step: every n-sided face becomes n quads. Colors are smoothed like positions.
+   Open borders follow the curve of the border (corners with a single face stay put), so a
+   plane or a half-modeled character keeps its outline. Faces keep their selection. */
+static Mesh subdiv_once(const Mesh *m)
+{
+    int nv = m->nv, ne = m->ne, nf = m->nf;
+    V3 *fp = xcalloc(nf + 1, sizeof(V3)), *fc = xcalloc(nf + 1, sizeof(V3));
+    V3 *qp = xcalloc(nv + 1, sizeof(V3)), *qc = xcalloc(nv + 1, sizeof(V3));
+    V3 *rp = xcalloc(nv + 1, sizeof(V3)), *rc = xcalloc(nv + 1, sizeof(V3));
+    V3 *bp = xcalloc(nv + 1, sizeof(V3)), *bc = xcalloc(nv + 1, sizeof(V3));
+    int *nfv = xcalloc(nv + 1, sizeof(int)), *nev = xcalloc(nv + 1, sizeof(int)), *nb = xcalloc(nv + 1, sizeof(int));
+    for (int f = 0; f < nf; f++) {
+        int o = m->fo[f], n = m->fo[f + 1] - o;
+        for (int k = 0; k < n; k++) { fp[f] = v3add(fp[f], m->p[m->fi[o + k]]); fc[f] = v3add(fc[f], m->c[m->fi[o + k]]); }
+        if (n) { fp[f] = v3mul(fp[f], 1.0f / n); fc[f] = v3mul(fc[f], 1.0f / n); }
+        for (int k = 0; k < n; k++) {
+            int v = m->fi[o + k];
+            qp[v] = v3add(qp[v], fp[f]);
+            qc[v] = v3add(qc[v], fc[f]);
+            nfv[v]++;
+        }
+    }
+    MB b;
+    mb_init(&b);
+    for (int v = 0; v < nv; v++) mb_vert(&b, m->p[v], m->c[v]);   /* placed below */
+    for (int e = 0; e < ne; e++) {
+        int a = m->ev[2 * e], c = m->ev[2 * e + 1], f0 = m->ef[2 * e], f1 = m->ef[2 * e + 1];
+        V3 mp = v3mul(v3add(m->p[a], m->p[c]), 0.5f), mc = v3mul(v3add(m->c[a], m->c[c]), 0.5f);
+        rp[a] = v3add(rp[a], mp); rp[c] = v3add(rp[c], mp);
+        rc[a] = v3add(rc[a], mc); rc[c] = v3add(rc[c], mc);
+        nev[a]++; nev[c]++;
+        if (f1 < 0) {
+            bp[a] = v3add(bp[a], m->p[c]); bp[c] = v3add(bp[c], m->p[a]);
+            bc[a] = v3add(bc[a], m->c[c]); bc[c] = v3add(bc[c], m->c[a]);
+            nb[a]++; nb[c]++;
+            mb_vert(&b, mp, mc);
+        } else {
+            mb_vert(&b, v3mul(v3add(v3add(m->p[a], m->p[c]), v3add(fp[f0], fp[f1])), 0.25f),
+                    v3mul(v3add(v3add(m->c[a], m->c[c]), v3add(fc[f0], fc[f1])), 0.25f));
+        }
+    }
+    for (int f = 0; f < nf; f++) mb_vert(&b, fp[f], fc[f]);
+    for (int v = 0; v < nv; v++) {
+        V3 P = m->p[v], C = m->c[v];
+        if (!nb[v] && nfv[v] >= 3 && nev[v]) {
+            float n = (float)nfv[v];
+            b.m.p[v] = v3mul(v3add(v3add(v3mul(qp[v], 1 / n), v3mul(rp[v], 2 / (float)nev[v])), v3mul(P, n - 3)), 1 / n);
+            b.m.c[v] = v3mul(v3add(v3add(v3mul(qc[v], 1 / n), v3mul(rc[v], 2 / (float)nev[v])), v3mul(C, n - 3)), 1 / n);
+        } else if (nb[v] == 2 && nfv[v] >= 2) {
+            b.m.p[v] = v3mul(v3add(bp[v], v3mul(P, 6)), 0.125f);
+            b.m.c[v] = v3mul(v3add(bc[v], v3mul(C, 6)), 0.125f);
+        }
+    }
+    HMap h;
+    edge_map(&h, m);
+    for (int f = 0; f < nf; f++) {
+        int o = m->fo[f], n = m->fo[f + 1] - o;
+        for (int k = 0; k < n; k++) {
+            int a = m->fi[o + k], nx = m->fi[o + (k + 1) % n], pv = m->fi[o + (k + n - 1) % n];
+            if (a == nx || a == pv) continue;
+            int e1 = edge_at(&h, a, nx), e0 = edge_at(&h, pv, a);
+            if (e1 < 0 || e0 < 0) continue;
+            int q[4] = { a, nv + e1, nv + ne + f, nv + e0 };
+            mb_face(&b, q, 4, m->fs[f]);
+        }
+    }
+    hm_free(&h);
+    free(fp); free(fc); free(qp); free(qc); free(rp); free(rc); free(bp); free(bc);
+    free(nfv); free(nev); free(nb);
+    return mb_finish(&b);
+}
+
+Mesh mesh_subdivide(const Mesh *m, int levels)
+{
+    Mesh cur = mesh_copy(m);
+    for (int l = 0; l < levels; l++) {
+        Mesh n = subdiv_once(&cur);
+        mesh_free(&cur);
+        cur = n;
+    }
+    return cur;
+}
+
+/* ---------------------------------------------------------------- mirror and symmetry */
+
+int mesh_mirror(Mesh *m, int axis, int side, float tol)
+{
+    if (!side) {
+        int pos = 0, neg = 0;
+        for (int v = 0; v < m->nv; v++) {
+            float c = (&m->p[v].x)[axis];
+            pos += c > tol;
+            neg += c < -tol;
+        }
+        side = pos >= neg ? 1 : -1;
+    }
+    MB b = mb_from_verts(m);
+    int nv0 = m->nv, made = 0;
+    for (int v = 0; v < nv0; v++)
+        if (fabsf((&b.m.p[v].x)[axis]) <= tol) (&b.m.p[v].x)[axis] = 0;
+    int *mir = xrealloc(NULL, (nv0 + 1) * sizeof(int)), *tmp = xrealloc(NULL, (m->fo[m->nf] + 1) * sizeof(int));
+    unsigned char *keep = xcalloc(m->nf + 1, 1);
+    for (int v = 0; v < nv0; v++) mir[v] = -1;
+    for (int f = 0; f < m->nf; f++) {
+        int o = m->fo[f], n = m->fo[f + 1] - o, onSeam = 1;
+        float c = 0;
+        for (int k = 0; k < n; k++) {
+            float x = (&b.m.p[m->fi[o + k]].x)[axis];
+            c += x;
+            if (x != 0) onSeam = 0;
+        }
+        if (onSeam || c / n * side < -tol) continue;   /* far side, or a wall on the mirror plane */
+        keep[f] = 1;
+        mb_face(&b, m->fi + o, n, m->fs[f]);
+        for (int k = 0; k < n; k++) {
+            int v = m->fi[o + k];
+            if (mir[v] >= 0) continue;
+            V3 p = b.m.p[v];
+            if ((&p.x)[axis] == 0) { mir[v] = v; continue; }
+            (&p.x)[axis] = -(&p.x)[axis];
+            mir[v] = mb_vert(&b, p, m->c[v]);
+        }
+    }
+    for (int f = 0; f < m->nf; f++) {
+        if (!keep[f]) continue;
+        int o = m->fo[f], n = m->fo[f + 1] - o;
+        for (int k = 0; k < n; k++) tmp[k] = mir[m->fi[o + n - 1 - k]];
+        mb_face(&b, tmp, n, m->fs[f]);
+        made++;
+    }
+    for (int e = 0; e < m->ne; e++) {
+        int a = m->ev[2 * e], c = m->ev[2 * e + 1];
+        if (m->eh[e] && mir[a] >= 0 && mir[c] >= 0) mb_hard(&b, mir[a], mir[c], m->eh[e]);
+    }
+    free(mir); free(tmp); free(keep);
+    mesh_replace(m, &b);
+    return made;
+}
+
+static int sortAxis;
+static int cmp_axis(const void *a, const void *b)
+{
+    float d = (&sortP[*(const int *)a].x)[sortAxis] - (&sortP[*(const int *)b].x)[sortAxis];
+    return d > 0 ? 1 : d < 0 ? -1 : 0;
+}
+
+int mesh_mirror_map(const Mesh *m, int axis, float tol, int *partner)
+{
+    int n = m->nv, k = (axis + 1) % 3, found = 0;
+    int *idx = xrealloc(NULL, (n + 1) * sizeof(int));
+    for (int v = 0; v < n; v++) idx[v] = v;
+    sortP = m->p;
+    sortAxis = k;
+    qsort(idx, n, sizeof(int), cmp_axis);
+    for (int v = 0; v < n; v++) {
+        V3 q = m->p[v];
+        partner[v] = -1;
+        if (fabsf((&q.x)[axis]) <= tol) { partner[v] = v; found++; continue; }
+        (&q.x)[axis] = -(&q.x)[axis];
+        float lo = (&q.x)[k] - tol, best = tol * tol;
+        int a = 0, z = n;
+        while (a < z) { int mid = (a + z) / 2; if ((&m->p[idx[mid]].x)[k] < lo) a = mid + 1; else z = mid; }
+        for (int i = a; i < n && (&m->p[idx[i]].x)[k] <= (&q.x)[k] + tol; i++) {
+            V3 d = v3sub(m->p[idx[i]], q);
+            float d2 = v3dot(d, d);
+            if (idx[i] != v && d2 <= best) { best = d2; partner[v] = idx[i]; }
+        }
+        found += partner[v] >= 0;
+    }
+    free(idx);
+    return found;
+}
+
+void mesh_mirror_comps(const Mesh *m, const int *vp, int *ep, int *fp)
+{
+    HMap h;
+    edge_map(&h, m);
+    for (int e = 0; e < m->ne; e++) {
+        int a = vp[m->ev[2 * e]], b = vp[m->ev[2 * e + 1]];
+        ep[e] = a >= 0 && b >= 0 && a != b ? edge_at(&h, a, b) : -1;
+    }
+    for (int f = 0; f < m->nf; f++) {
+        int o = m->fo[f], n = m->fo[f + 1] - o, a = m->fi[o], c = m->fi[o + 1];
+        fp[f] = -1;
+        int e = a != c ? edge_at(&h, a, c) : -1, pe = e >= 0 ? ep[e] : -1;
+        for (int s = 0; pe >= 0 && s < 2 && fp[f] < 0; s++) {
+            int g = m->ef[2 * pe + s], ok = g >= 0 && m->fo[g + 1] - m->fo[g] == n;
+            for (int k = 0; ok && k < n; k++) ok = vp[m->fi[o + k]] >= 0 && corner_at(m, g, vp[m->fi[o + k]]) >= 0;
+            if (ok) fp[f] = g;
+        }
+    }
+    hm_free(&h);
+}
+
+/* ---------------------------------------------------------------- glTF binary (.glb) export */
+
+typedef struct { char *s; size_t n, cap; } SBuf;
+
+static void sb_printf(SBuf *b, const char *fmt, ...)
+{
+    va_list ap;
+    for (;;) {
+        va_start(ap, fmt);
+        int k = vsnprintf(b->s ? b->s + b->n : NULL, b->s ? b->cap - b->n : 0, fmt, ap);
+        va_end(ap);
+        if (k < 0) return;
+        if (b->s && b->n + (size_t)k < b->cap) { b->n += (size_t)k; return; }
+        b->cap = (b->cap + (size_t)k + 1) * 2;
+        b->s = xrealloc(b->s, b->cap);
+    }
+}
+
+static float srgb_to_linear(float c)
+{
+    c = c < 0 ? 0 : c > 1 ? 1 : c;
+    return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
+}
+
+static void put_u32(FILE *f, unsigned v)
+{
+    unsigned char b[4] = { (unsigned char)v, (unsigned char)(v >> 8), (unsigned char)(v >> 16), (unsigned char)(v >> 24) };
+    fwrite(b, 1, 4, f);
+}
+
+int glb_save(const char *path, int n, const Mesh *const *ms, const M4 *mats, const char *const *names, const float *angles)
+{
+    SBuf js = { 0 }, nodes = { 0 }, meshes = { 0 }, acc = { 0 }, views = { 0 };
+    unsigned char *bin = NULL;
+    size_t nbin = 0;
+    int nm = 0;
+    for (int i = 0; i < n; i++) {
+        const Mesh *m = ms[i];
+        if (!m->nf) continue;
+        M4 M = mats[i], N = m4_inv(M);
+        V3 c0 = m4_col(M, 0), c1 = m4_col(M, 1), c2 = m4_col(M, 2);
+        int flip = v3dot(v3cross(c0, c1), c2) < 0, nc = m->fo[m->nf], nt = 0;
+        for (int f = 0; f < m->nf; f++) nt += m->fo[f + 1] - m->fo[f] - 2;
+        size_t vb = (size_t)nc * 12, ib = (size_t)nt * 12, base = nbin;
+        bin = xrealloc(bin, nbin + 3 * vb + ib);
+        float *pos = (float *)(bin + base), *nrm = (float *)(bin + base + vb), *col = (float *)(bin + base + 2 * vb);
+        unsigned *ix = (unsigned *)(bin + base + 3 * vb);
+        V3 *cn = xrealloc(NULL, (nc + 1) * sizeof(V3)), *cp = xrealloc(NULL, (nc + 1) * sizeof(V3));
+        mesh_cnormals(m, angles ? angles[i] : 0, cn);
+        V3 lo = v3(1e30f, 1e30f, 1e30f), hi = v3(-1e30f, -1e30f, -1e30f);
+        for (int c = 0; c < nc; c++) {
+            int v = m->fi[c];
+            V3 p = m4_pt(M, m->p[v]), q = cn[c];
+            q = v3norm(v3(N.m[0] * q.x + N.m[1] * q.y + N.m[2] * q.z, N.m[4] * q.x + N.m[5] * q.y + N.m[6] * q.z,
+                          N.m[8] * q.x + N.m[9] * q.y + N.m[10] * q.z));
+            if (v3dot(q, q) < 0.5f) q = v3(0, 1, 0);
+            cp[c] = m->p[v];
+            pos[3 * c] = p.x; pos[3 * c + 1] = p.y; pos[3 * c + 2] = p.z;
+            nrm[3 * c] = q.x; nrm[3 * c + 1] = q.y; nrm[3 * c + 2] = q.z;
+            col[3 * c] = srgb_to_linear(m->c[v].x); col[3 * c + 1] = srgb_to_linear(m->c[v].y); col[3 * c + 2] = srgb_to_linear(m->c[v].z);
+            lo = v3(fminf(lo.x, p.x), fminf(lo.y, p.y), fminf(lo.z, p.z));
+            hi = v3(fmaxf(hi.x, p.x), fmaxf(hi.y, p.y), fmaxf(hi.z, p.z));
+        }
+        int *corn = xrealloc(NULL, (nc + 1) * sizeof(int)), *tri = xrealloc(NULL, 3 * (nc + 1) * sizeof(int)), o = 0;
+        for (int c = 0; c < nc; c++) corn[c] = c;
+        for (int f = 0; f < m->nf; f++) {
+            int s = m->fo[f], k = m->fo[f + 1] - s;
+            if (k < 3) continue;
+            if (k == 3) { tri[0] = s; tri[1] = s + 1; tri[2] = s + 2; }
+            else ear_clip(cp, corn + s, k, tri);
+            for (int t = 0; t < 3 * (k - 2); t += 3) {
+                ix[o++] = (unsigned)tri[t];
+                ix[o++] = (unsigned)tri[t + (flip ? 2 : 1)];
+                ix[o++] = (unsigned)tri[t + (flip ? 1 : 2)];
+            }
+        }
+        free(cn); free(cp); free(corn); free(tri);
+        nbin += 3 * vb + ib;
+
+        char nmb[64];
+        size_t q = 0;
+        for (const char *s = names ? names[i] : "mesh"; *s && q < sizeof nmb - 1; s++)
+            nmb[q++] = *s == '"' || *s == '\\' || (unsigned char)*s < 32 ? '_' : *s;
+        nmb[q] = 0;
+        int a = 4 * nm;
+        sb_printf(&nodes, "%s{\"name\":\"%s\",\"mesh\":%d}", nm ? "," : "", nmb, nm);
+        sb_printf(&meshes, "%s{\"name\":\"%s\",\"primitives\":[{\"attributes\":{\"POSITION\":%d,\"NORMAL\":%d,\"COLOR_0\":%d},"
+                  "\"indices\":%d,\"material\":0}]}", nm ? "," : "", nmb, a, a + 1, a + 2, a + 3);
+        sb_printf(&acc, "%s{\"bufferView\":%d,\"componentType\":5126,\"count\":%d,\"type\":\"VEC3\",\"min\":[%.9g,%.9g,%.9g],\"max\":[%.9g,%.9g,%.9g]},"
+                  "{\"bufferView\":%d,\"componentType\":5126,\"count\":%d,\"type\":\"VEC3\"},"
+                  "{\"bufferView\":%d,\"componentType\":5126,\"count\":%d,\"type\":\"VEC3\"},"
+                  "{\"bufferView\":%d,\"componentType\":5125,\"count\":%d,\"type\":\"SCALAR\"}",
+                  nm ? "," : "", a, nc, lo.x, lo.y, lo.z, hi.x, hi.y, hi.z, a + 1, nc, a + 2, nc, a + 3, o);
+        for (int k = 0; k < 4; k++)
+            sb_printf(&views, "%s{\"buffer\":0,\"byteOffset\":%lu,\"byteLength\":%lu,\"target\":%d}", nm || k ? "," : "",
+                      (unsigned long)(base + k * vb), (unsigned long)(k < 3 ? vb : (size_t)o * 4), k < 3 ? 34962 : 34963);
+        nm++;
+    }
+    sb_printf(&js, "{\"asset\":{\"version\":\"2.0\",\"generator\":\"tuff3d\"},\"scene\":0,\"scenes\":[{\"nodes\":[");
+    for (int i = 0; i < nm; i++) sb_printf(&js, "%s%d", i ? "," : "", i);
+    sb_printf(&js, "]}],\"nodes\":[%s],\"meshes\":[%s],\"materials\":[{\"name\":\"VertexColor\",\"pbrMetallicRoughness\":"
+              "{\"baseColorFactor\":[1,1,1,1],\"metallicFactor\":0,\"roughnessFactor\":0.8}}],"
+              "\"accessors\":[%s],\"bufferViews\":[%s],\"buffers\":[{\"byteLength\":%lu}]}",
+              nodes.s ? nodes.s : "", meshes.s ? meshes.s : "", acc.s ? acc.s : "", views.s ? views.s : "", (unsigned long)nbin);
+    while (js.n % 4) sb_printf(&js, " ");
+    FILE *f = fopen(path, "wb");
+    int ok = f != NULL;
+    if (f) {
+        size_t binPad = (4 - nbin % 4) % 4;
+        put_u32(f, 0x46546C67u);   /* "glTF" */
+        put_u32(f, 2);
+        put_u32(f, (unsigned)(12 + 8 + js.n + (nm ? 8 + nbin + binPad : 0)));
+        put_u32(f, (unsigned)js.n);
+        put_u32(f, 0x4E4F534Au);   /* "JSON" */
+        fwrite(js.s, 1, js.n, f);
+        if (nm) {
+            static const unsigned char zero[4] = { 0 };
+            put_u32(f, (unsigned)(nbin + binPad));
+            put_u32(f, 0x004E4942u);   /* "BIN\0" */
+            fwrite(bin, 1, nbin, f);
+            fwrite(zero, 1, binPad, f);
+        }
+        ok = !ferror(f);
+        if (fclose(f)) ok = 0;
+    }
+    free(js.s); free(nodes.s); free(meshes.s); free(acc.s); free(views.s); free(bin);
+    return ok ? nm : -1;
 }
