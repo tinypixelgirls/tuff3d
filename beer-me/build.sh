@@ -29,7 +29,7 @@ if [ ! -f debug.keystore ]; then
         -storepass android -keypass android -dname "CN=Beer Me Debug" >/dev/null
 fi
 zipalign -f -p 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
-apksigner sign --ks debug.keystore --ks-key-alias beerme --ks-pass pass:android --key-pass pass:android \
+apksigner sign --v4-signing-enabled false --ks debug.keystore --ks-key-alias beerme --ks-pass pass:android --key-pass pass:android \
     --out BeerMe.apk "$OUT/aligned.apk"
 apksigner verify BeerMe.apk
 echo "== done: $(pwd)/BeerMe.apk ($(du -h BeerMe.apk | cut -f1))"
